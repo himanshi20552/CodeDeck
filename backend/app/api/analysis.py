@@ -16,6 +16,7 @@ from app.api.schemas import (
     QuestionRequest,
     RepositoryAnswerOut,
 )
+from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import Analysis, Deployment, GeneratedFile, PipelineStep, Project, ReleaseApproval
 from app.graph.workflow import run_analysis_workflow
@@ -26,6 +27,7 @@ from app.services.repository_ai import (
     run_ai_generated_tests,
 )
 from app.services.deployment_contract import build_deployment_contract
+from app.services.pipeline import upsert_step
 
 router = APIRouter(prefix="/api/projects", tags=["analysis"])
 logger = logging.getLogger("deploymind")
@@ -83,6 +85,8 @@ def _step_status(step, analysis_payload):
         return "Running"
     if status == "failed":
         return "Failed"
+    if status == "skipped":
+        return "Skipped"
     if status in {"completed", "warning"}:
         if step.name == "Tests" and (analysis_payload.get("test_result") or {}).get("skipped"):
             return "Skipped"
@@ -116,12 +120,28 @@ def _fail(step: str, message: str, details: str | None = None, status_code: int 
     return JSONResponse(status_code=status_code, content=body)
 
 
-@router.post("/{project_id}/analyze", response_model=AnalysisOut)
+@router.post("/{project_id}/analyze")
 def start_analysis(project_id: int, db: Session = Depends(get_db)):
     project = _get_project(project_id, db)
     if project.status in {"analyzing", "deploying", "staging_cancel_requested"}:
         raise HTTPException(status_code=409, detail="An analysis or deployment operation is already active for this project")
     logger.info("analysis started for project %s", project_id)
+
+    if settings.deployment_target == "remote":
+        if not settings.remote_worker_url or not settings.remote_worker_token:
+            raise HTTPException(status_code=503, detail="Repository analysis requires the configured EC2 worker URL and token")
+        row = Deployment(
+            project_id=project_id, environment="analysis", version="repository",
+            status="QUEUED", deployment_type="remote_analysis",
+            details={"target": "aws-ec2-k3s", "logs": [{"message": "Repository analysis queued for the EC2 worker"}],
+                     "worker_payload": {"operation": "analysis", "project_id": project_id}},
+        )
+        db.add(row)
+        project.status = "analyzing"
+        upsert_step(db, project_id, "Repository Analysis", "queued", result="Queued for EC2 worker execution")
+        db.commit()
+        db.refresh(row)
+        return {"status": "QUEUED", "job_id": row.id, "message": "Repository analysis queued for the EC2 worker"}
 
     final = run_analysis_workflow(project_id, project.repository_url, project.repository_name)
     db.refresh(project)
@@ -137,6 +157,19 @@ def start_analysis(project_id: int, db: Session = Depends(get_db)):
 
     # Partial failure after analysis still returns analysis so the UI can show files/pipeline
     return analysis
+
+
+@router.get("/{project_id}/jobs/{job_id}")
+def get_project_job(project_id: int, job_id: int, db: Session = Depends(get_db)):
+    _get_project(project_id, db)
+    row = db.get(Deployment, job_id)
+    if row is None or row.project_id != project_id or row.deployment_type not in {"remote_analysis", "remote_ai"}:
+        raise HTTPException(status_code=404, detail="Worker job not found")
+    details = row.details if isinstance(row.details, dict) else {}
+    logs = details.get("logs") if isinstance(details.get("logs"), list) else []
+    latest_log = logs[-1] if logs and isinstance(logs[-1], dict) else {}
+    return {"id": row.id, "status": row.status, "result": details.get("result"),
+            "failure_reason": details.get("failure_reason"), "message": latest_log.get("message") or details.get("message")}
 
 
 @router.get("/{project_id}/analysis", response_model=AnalysisOut | None)
@@ -462,12 +495,28 @@ def get_deployment_contract(project_id: int, db: Session = Depends(get_db)):
     return build_deployment_contract(project_id, dict(analysis.analysis_result or {}), files)
 
 
-@router.post("/{project_id}/qa", response_model=RepositoryAnswerOut)
+@router.post("/{project_id}/qa")
 def ask_repository_question(project_id: int, body: QuestionRequest, db: Session = Depends(get_db)):
     project = _get_project(project_id, db)
     analysis = db.query(Analysis).filter(Analysis.project_id == project_id).first()
     if not analysis:
         raise HTTPException(status_code=400, detail="Run analysis before asking repository questions")
+
+    if settings.deployment_target == "remote":
+        if not settings.remote_worker_url or not settings.remote_worker_token:
+            raise HTTPException(status_code=503, detail="Repository questions require the configured EC2 worker URL and token")
+        row = Deployment(
+            project_id=project_id, environment="analysis", version="repository-question",
+            status="QUEUED", deployment_type="remote_ai",
+            details={"target": "aws-ec2-k3s", "operation": "repository_question",
+                     "logs": [{"message": "Repository question queued for the EC2 worker"}],
+                     "worker_payload": {"operation": "repository_question", "project_id": project_id,
+                                        "question": body.question.strip()}},
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {"status": "QUEUED", "job_id": row.id, "message": "Repository question queued for the EC2 worker"}
 
     payload = dict(analysis.analysis_result or {})
     payload["repository_url"] = project.repository_url

@@ -114,6 +114,8 @@ class WorkerClient:
 
 def _phase(message: str) -> str:
     text = message.lower()
+    if "production" in text or "traffic" in text:
+        return "VERIFYING" if "traffic" in text or "smoke" in text or "healthy" in text else "DEPLOYING"
     if "build" in text or "image" in text:
         return "BUILDING"
     if "rollout" in text or "smoke" in text or "healthy" in text or "wait" in text:
@@ -139,6 +141,7 @@ def _execute(client: WorkerClient, job: dict) -> None:
 
     payload = job
     execution_succeeded = False
+    partial_result: dict = {}
     try:
         if payload.get("operation") == "cleanup":
             from app.services import kubernetes as k8s_svc
@@ -173,6 +176,69 @@ def _execute(client: WorkerClient, job: dict) -> None:
             client.post(f"/api/worker/jobs/{job_id}/complete", {"status": "SUCCEEDED", "result": result})
             return
 
+        if payload.get("operation") == "production":
+            required = ("project_id", "approval_id", "source_staging_deployment_id", "repository_url", "repository_name")
+            if any(payload.get(name) is None for name in required):
+                raise ValueError("Approved production job is missing required release data")
+            from app.agents.deployment_agent import deploy_green, switch_traffic
+            report("Building the approved production GREEN release")
+            with use_deployment_target("remote"):
+                production = deploy_green(
+                    project_id=int(payload["project_id"]),
+                    repository_url=payload["repository_url"],
+                    repository_name=payload["repository_name"],
+                    analysis=payload.get("analysis") or {},
+                    dockerfile=payload.get("dockerfile") or "",
+                    k8s_files=payload.get("k8s_files") or {},
+                )
+                production_data = production.model_dump(mode="json")
+                partial_result["production"] = production_data
+                if (production_data.get("smoke") or {}).get("status") not in {"passed", "success", "healthy"}:
+                    raise RuntimeError("Production GREEN rollout did not pass its smoke test; traffic was not switched")
+                report("Production GREEN is healthy; switching application traffic")
+                traffic = switch_traffic(production_data.get("app_name") or payload["repository_name"], production_data.get("namespace"))
+                partial_result["traffic_switch"] = traffic
+                if traffic.get("status") != "healthy" or (traffic.get("smoke") or {}).get("status") not in {"passed", "success", "healthy"}:
+                    raise RuntimeError("Production traffic switch or post-switch smoke verification failed")
+            execution_succeeded = True
+            client.post(f"/api/worker/jobs/{job_id}/complete", {"status": "SUCCEEDED", "result": partial_result})
+            return
+
+        if payload.get("operation") == "analysis":
+            from app.graph.workflow import run_analysis_workflow
+            report("Starting repository analysis on the EC2 worker")
+            def persist(update: dict) -> None:
+                client.post(f"/api/worker/jobs/{job_id}/workspace-update", update)
+            final = run_analysis_workflow(
+                project_id=int(payload["project_id"]), repository_url=payload["repository_url"],
+                repository_name=payload["repository_name"], persistence_sink=persist,
+            )
+            if final.get("status") == "failed":
+                errors = final.get("errors") or []
+                failure = errors[0].get("message") if errors and isinstance(errors[0], dict) else "Repository analysis failed on the EC2 worker"
+                client.post(f"/api/worker/jobs/{job_id}/complete", {
+                    "status": "FAILED", "failure_reason": str(failure)[:4000],
+                    "result": {"workflow_status": final.get("status")},
+                })
+            else:
+                client.post(f"/api/worker/jobs/{job_id}/complete", {
+                    "status": "SUCCEEDED", "result": {"workflow_status": final.get("status")},
+                })
+            execution_succeeded = True
+            return
+
+        if payload.get("operation") == "repository_question":
+            from app.services.repository_ai import answer_repository_question
+            report("Indexing repository and preparing a grounded answer on the EC2 worker")
+            context = dict(payload.get("analysis") or {})
+            context["repository_url"] = payload["repository_url"]
+            result = answer_repository_question(int(payload["project_id"]), payload["question"], context)
+            execution_succeeded = True
+            client.post(f"/api/worker/jobs/{job_id}/complete", {
+                "status": "SUCCEEDED", "result": result.model_dump(mode="json"),
+            })
+            return
+
         from app.agents.deployment_agent import deploy_staging
         with use_deployment_target("remote"):
             result = deploy_staging(
@@ -201,7 +267,7 @@ def _execute(client: WorkerClient, job: dict) -> None:
         try:
             client.post(
                 f"/api/worker/jobs/{job_id}/complete",
-                {"status": "FAILED", "failure_reason": message[-4000:], "result": {}},
+                {"status": "FAILED", "failure_reason": message[-4000:], "result": partial_result},
             )
         except Exception:
             logger.exception("could not persist failure for job %s", job_id)

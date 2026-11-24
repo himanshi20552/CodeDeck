@@ -94,8 +94,8 @@ def _approval_detail(db: Session, approval: ReleaseApproval) -> dict:
 
 
 def _ensure_production_available() -> None:
-    if settings.deployment_target == "remote":
-        raise HTTPException(status_code=501, detail="Production deployment is not available through the current remote worker pipeline")
+    if settings.deployment_target == "remote" and (not settings.remote_worker_url or not settings.remote_worker_token):
+        raise HTTPException(status_code=503, detail="Remote production rollout requires the EC2 worker URL and token")
 
 
 @router.post("/projects/{project_id}/approvals", status_code=201)
@@ -177,6 +177,9 @@ def _decision(approval_id: int, decision: str, body: DecisionRequest, background
             if project:
                 project.status = "production_deploying"
             upsert_step(db, approval.project_id, "Production", "running", result=f"Release approved by {actor}; production rollout queued")
+            if settings.deployment_target == "remote":
+                from app.api.deployments import queue_remote_production
+                queue_remote_production(db, approval)
         else:
             if project:
                 project.status = "release_rejected"
@@ -188,9 +191,13 @@ def _decision(approval_id: int, decision: str, body: DecisionRequest, background
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        db.rollback()
+        raise
     if decision == "approved" and not demo_mode:
-        from app.api.deployments import _bg_deploy_production
-        background_tasks.add_task(_bg_deploy_production, approval.project_id, approval.id)
+        if settings.deployment_target != "remote":
+            from app.api.deployments import _bg_deploy_production
+            background_tasks.add_task(_bg_deploy_production, approval.project_id, approval.id)
     db.refresh(approval)
     response = _approval_detail(db, approval)
     response["demo_mode"] = demo_mode

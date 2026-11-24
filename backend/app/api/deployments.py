@@ -324,6 +324,44 @@ def _bg_deploy_production(project_id: int, approval_id: int):
         db.close()
 
 
+def queue_remote_production(db: Session, approval: ReleaseApproval) -> Deployment:
+    """Persist an approved production promotion for the authenticated EC2 worker."""
+    if not settings.remote_worker_url or not settings.remote_worker_token:
+        raise HTTPException(status_code=503, detail="Remote production rollout requires the EC2 worker URL and token")
+    if approval.status != "Production Deploying" or approval.decision != "approved":
+        raise HTTPException(status_code=409, detail="Production rollout requires a recorded approval")
+    active = db.query(Deployment).filter(
+        Deployment.deployment_type == "remote_production",
+        Deployment.project_id == approval.project_id,
+        Deployment.status.in_(["QUEUED", "RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"]),
+    ).all()
+    if any((row.details or {}).get("approval_id") == approval.id for row in active):
+        raise HTTPException(status_code=409, detail="A production rollout is already queued for this approval")
+    project = db.get(Project, approval.project_id)
+    staging = db.get(Deployment, approval.staging_deployment_id) if approval.staging_deployment_id else None
+    if project is None or staging is None or staging.project_id != approval.project_id:
+        raise HTTPException(status_code=409, detail="The approved release project or staging deployment is missing")
+    from app.services.release_approvals import staging_verification
+    verified, reason, _ = staging_verification(db, staging)
+    if not verified:
+        raise HTTPException(status_code=409, detail=f"Production gate revalidation failed: {reason}")
+    job = Deployment(
+        project_id=project.id, environment="production", version="green", status="QUEUED",
+        deployment_type="remote_production",
+        details={
+            "target": "aws-ec2-k3s", "namespace": settings.k8s_namespace,
+            "approval_id": approval.id, "source_staging_deployment_id": staging.id,
+            "logs": [{"time": datetime.now(timezone.utc).isoformat(), "message": "Approved production promotion queued for the EC2 worker"}],
+            "worker_payload": {"operation": "production", "project_id": project.id,
+                               "approval_id": approval.id, "source_staging_deployment_id": staging.id},
+        },
+    )
+    db.add(job)
+    db.flush()
+    approval.production_deployment_id = job.id
+    return job
+
+
 @router.post("/{project_id}/deploy/staging", status_code=202)
 def deploy_staging(
     project_id: int,
@@ -517,7 +555,7 @@ def list_deployments(project_id: int, db: Session = Depends(get_db)):
     _get_project(project_id, db)
     return (
         db.query(Deployment)
-        .filter(Deployment.project_id == project_id)
+        .filter(Deployment.project_id == project_id, Deployment.deployment_type.notin_(["remote_analysis", "remote_ai"]))
         .order_by(Deployment.created_at.desc())
         .all()
     )

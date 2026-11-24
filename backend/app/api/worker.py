@@ -12,9 +12,108 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.database import get_db
-from app.db.models import Deployment, Project, WorkerHeartbeat
+from app.db.models import Analysis, Deployment, GeneratedFile, Project, ReleaseApproval, WorkerHeartbeat
 from app.services.pipeline import upsert_step
 from app.services.monitoring import monitoring_service
+
+
+def _fail_remote_production(db: Session, row: Deployment, reason: str) -> None:
+    approval_id = (row.details or {}).get("approval_id")
+    approval = db.get(ReleaseApproval, approval_id) if isinstance(approval_id, int) else None
+    if approval and approval.status == "Production Deploying":
+        from app.services.release_approvals import transition_release
+        transition_release(db, approval, "Failed", event_type="production_worker_failed",
+                           comments=reason[:4000], details={"worker_job_id": row.id})
+    project = db.get(Project, row.project_id)
+    if project:
+        project.status = "production_failed"
+    upsert_step(db, row.project_id, "Production", "failed", error=reason[:4000])
+
+
+def _complete_remote_production(db: Session, row: Deployment, update: "Completion", details: dict) -> dict:
+    result = update.result if isinstance(update.result, dict) else {}
+    production = result.get("production") if isinstance(result.get("production"), dict) else {}
+    traffic = result.get("traffic_switch") if isinstance(result.get("traffic_switch"), dict) else {}
+    smoke = production.get("smoke") if isinstance(production.get("smoke"), dict) else {}
+    traffic_smoke = traffic.get("smoke") if isinstance(traffic.get("smoke"), dict) else {}
+    success = update.status == "SUCCEEDED"
+    reason = _redact(update.failure_reason or "") if update.failure_reason else None
+    if success and (smoke.get("status") not in {"passed", "success", "healthy"}
+                    or traffic.get("status") != "healthy"
+                    or traffic_smoke.get("status") not in {"passed", "success", "healthy"}):
+        success = False
+        reason = "Worker did not provide successful production and post-switch smoke verification"
+    approval_id = details.get("approval_id")
+    approval = db.get(ReleaseApproval, approval_id) if isinstance(approval_id, int) else None
+    if approval is None or approval.project_id != row.project_id or approval.status != "Production Deploying" or approval.decision != "approved":
+        success = False
+        reason = "Production completion no longer matches an approved active release"
+    now = datetime.now(timezone.utc).isoformat()
+    namespace = production.get("namespace") or details.get("namespace")
+    app_name = production.get("app_name")
+    green = Deployment(
+        project_id=row.project_id, environment="production", version="green",
+        status="healthy" if success else "failed", deployment_type="production_green",
+        details={**production, "target": "aws-ec2-k3s", "approval_id": approval_id,
+                 "source_staging_deployment_id": details.get("source_staging_deployment_id"),
+                 "namespace": namespace, "app_name": app_name, "smoke": smoke,
+                 "promoted": success, "started_at": details.get("started_at"), "completed_at": now,
+                 "failure_reason": None if success else reason},
+    )
+    db.add(green)
+    db.flush()
+    if success:
+        switch = Deployment(
+            project_id=row.project_id, environment="production", version="green", status="healthy",
+            deployment_type="traffic_switch",
+            details={**traffic, "target": "aws-ec2-k3s", "approval_id": approval_id,
+                     "namespace": namespace, "app_name": app_name,
+                     "started_at": details.get("started_at"), "completed_at": now},
+        )
+        db.add(switch)
+        db.flush()
+        green_details = dict(green.details or {})
+        green_details["traffic_switch_deployment_id"] = switch.id
+        green.details = green_details
+        approval.production_deployment_id = green.id
+        from app.services.release_approvals import transition_release
+        transition_release(db, approval, "Production Healthy", event_type="production_deployment_healthy",
+                           details={"production_deployment_id": green.id, "traffic_switch_deployment_id": switch.id,
+                                    "worker_job_id": row.id})
+        project = db.get(Project, row.project_id)
+        if project:
+            project.status = "production_healthy"
+        upsert_step(db, row.project_id, "Production", "completed", result="Remote GREEN rollout and traffic switch passed smoke verification")
+        upsert_step(db, row.project_id, "Completed", "completed", result="Production active on GREEN")
+        monitoring_service.process_deployment_outcome(db, green)
+    else:
+        if not reason:
+            reason = "Remote production rollout failed before healthy traffic promotion"
+        approval_id = details.get("approval_id")
+        approval = db.get(ReleaseApproval, approval_id) if isinstance(approval_id, int) else None
+        if approval and approval.status == "Production Deploying":
+            from app.services.release_approvals import transition_release
+            transition_release(db, approval, "Failed", event_type="production_deployment_failed",
+                               comments=reason[:4000], details={"production_deployment_id": green.id,
+                                                               "worker_job_id": row.id})
+            approval.production_deployment_id = green.id
+        project = db.get(Project, row.project_id)
+        if project:
+            project.status = "production_failed"
+        upsert_step(db, row.project_id, "Production", "failed", error=reason)
+        monitoring_service.process_deployment_outcome(db, green)
+    details.pop("worker_payload", None)
+    details.update({"result": result, "failure_reason": None if success else reason,
+                    "completed_at": now, "production_deployment_id": green.id})
+    row.status = "SUCCEEDED" if success else "FAILED"
+    row.details = details
+    heartbeat = db.get(WorkerHeartbeat, settings.worker_id)
+    if heartbeat and (heartbeat.details or {}).get("active_job_id") == row.id:
+        heartbeat_details = dict(heartbeat.details or {})
+        heartbeat_details.pop("active_job_id", None)
+        heartbeat.details = heartbeat_details
+    db.commit()
+    return {"ok": True}
 
 router = APIRouter(prefix="/api/worker", tags=["deployment-worker"])
 
@@ -40,6 +139,18 @@ class Completion(BaseModel):
 class Heartbeat(BaseModel):
     worker_id: str = Field(min_length=1, max_length=100)
     details: dict = Field(default_factory=dict)
+
+
+class WorkspaceUpdate(BaseModel):
+    operation: str = Field(min_length=1, max_length=40)
+    project_id: int = Field(gt=0)
+    status: str | None = Field(default=None, max_length=40)
+    name: str | None = Field(default=None, max_length=100)
+    result: str | None = Field(default=None, max_length=10000)
+    error: str | None = Field(default=None, max_length=10000)
+    analysis: dict | None = None
+    security_score: int | None = Field(default=None, ge=0, le=100)
+    files: dict[str, str] | None = None
 
 
 def _redact(message: str) -> str:
@@ -82,8 +193,16 @@ def _fail_stale_worker_job(db: Session, heartbeat_row: WorkerHeartbeat | None) -
         project = db.get(Project, interrupted.project_id)
         if project and interrupted.deployment_type == "remote_staging":
             project.status = "staging_failed"
-        monitoring_service.process_deployment_outcome(db, interrupted)
-        if interrupted.deployment_type != "remote_autoscaling":
+        if interrupted.deployment_type == "remote_production":
+            _fail_remote_production(db, interrupted, reason)
+        elif interrupted.deployment_type == "remote_analysis":
+            project = db.get(Project, interrupted.project_id)
+            if project:
+                project.status = "failed"
+            upsert_step(db, interrupted.project_id, "Repository Analysis", "failed", error=reason)
+        if interrupted.deployment_type in {"remote_staging", "remote_cleanup", "remote_production"}:
+            monitoring_service.process_deployment_outcome(db, interrupted)
+        if interrupted.deployment_type in {"remote_staging", "remote_cleanup"}:
             step_name = "Cleanup" if interrupted.deployment_type == "remote_cleanup" else "Staging"
             upsert_step(db, interrupted.project_id, step_name, "failed", error=reason)
     heartbeat_details = dict(heartbeat_row.details or {})
@@ -114,8 +233,15 @@ def heartbeat(payload: Heartbeat, db: Session = Depends(get_db)):
                 project = db.get(Project, interrupted.project_id)
                 if project and interrupted.deployment_type == "remote_staging":
                     project.status = "staging_failed"
-                monitoring_service.process_deployment_outcome(db, interrupted)
-                if interrupted.deployment_type != "remote_autoscaling":
+                if interrupted.deployment_type == "remote_production":
+                    _fail_remote_production(db, interrupted, details["failure_reason"])
+                elif interrupted.deployment_type == "remote_analysis":
+                    if project:
+                        project.status = "failed"
+                    upsert_step(db, interrupted.project_id, "Repository Analysis", "failed", error=details["failure_reason"])
+                if interrupted.deployment_type in {"remote_staging", "remote_cleanup", "remote_production"}:
+                    monitoring_service.process_deployment_outcome(db, interrupted)
+                if interrupted.deployment_type in {"remote_staging", "remote_cleanup"}:
                     step_name = "Cleanup" if interrupted.deployment_type == "remote_cleanup" else "Staging"
                     upsert_step(db, interrupted.project_id, step_name, "failed", error=details["failure_reason"])
         row.last_seen = datetime.now(timezone.utc)
@@ -131,7 +257,7 @@ def claim_job(db: Session = Depends(get_db)):
     _fail_stale_worker_job(db, heartbeat_row)
     active_count = db.scalar(
         select(func.count(Deployment.id)).where(
-            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling"]),
+            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"]),
             Deployment.status.in_(["RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"]),
         )
     ) or 0
@@ -140,7 +266,7 @@ def claim_job(db: Session = Depends(get_db)):
         return {"job": None}
     row = db.scalar(
         select(Deployment)
-        .where(Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling"]), Deployment.status == "QUEUED")
+        .where(Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"]), Deployment.status == "QUEUED")
         .order_by(Deployment.created_at.asc(), Deployment.id.asc())
         .with_for_update(skip_locked=True)
         .limit(1)
@@ -203,6 +329,94 @@ def claim_job(db: Session = Depends(get_db)):
             row.details = details
             db.commit()
             return {"job": None}
+    if row.deployment_type == "remote_production":
+        payload = dict(payload)
+        approval_id = payload.get("approval_id")
+        staging_id = payload.get("source_staging_deployment_id")
+        approval = db.get(ReleaseApproval, approval_id) if type(approval_id) is int else None
+        staging = db.get(Deployment, staging_id) if type(staging_id) is int else None
+        project = db.get(Project, row.project_id)
+        valid = bool(
+            payload.get("operation") == "production"
+            and payload.get("project_id") == row.project_id
+            and (details.get("approval_id") == approval_id)
+            and (details.get("source_staging_deployment_id") == staging_id)
+            and approval and approval.project_id == row.project_id
+            and approval.status == "Production Deploying" and approval.decision == "approved"
+            and approval.staging_deployment_id == staging_id
+            and staging and staging.project_id == row.project_id
+            and staging.deployment_type == "remote_staging"
+            and project and project.repository_url and project.repository_name
+        )
+        verified, reason, _ = (False, "Approved staging deployment is unavailable", {})
+        if valid and staging:
+            from app.services.release_approvals import staging_verification
+            verified, reason, _ = staging_verification(db, staging)
+        if not valid or not verified:
+            failure = reason if valid else "Production worker job failed approval, project, or staging validation"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            _fail_remote_production(db, row, failure)
+            db.commit()
+            return {"job": None}
+        analysis = db.query(Analysis).filter(Analysis.project_id == row.project_id).first()
+        files = {item.filename: item.content for item in db.query(GeneratedFile).filter(GeneratedFile.project_id == row.project_id).all()}
+        if analysis is None or not files.get("Dockerfile") or not any(name.lower().endswith((".yaml", ".yml")) for name in files):
+            failure = "Production job is missing the persisted analysis or generated deployment files"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            _fail_remote_production(db, row, failure)
+            db.commit()
+            return {"job": None}
+        payload.update({
+            "repository_url": project.repository_url,
+            "repository_name": project.repository_name,
+            "analysis": dict(analysis.analysis_result or {}),
+            "dockerfile": files["Dockerfile"],
+            "k8s_files": {name: content for name, content in files.items() if name.lower().endswith((".yaml", ".yml"))},
+            "namespace": settings.k8s_namespace,
+        })
+    if row.deployment_type == "remote_analysis":
+        payload = dict(payload)
+        project = db.get(Project, row.project_id)
+        if (payload.get("operation") != "analysis" or payload.get("project_id") != row.project_id
+                or project is None or project.status != "analyzing"):
+            failure = "Repository analysis job failed project or operation validation"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            if project:
+                project.status = "failed"
+            upsert_step(db, row.project_id, "Repository Analysis", "failed", error=failure)
+            db.commit()
+            return {"job": None}
+        payload["repository_url"] = project.repository_url
+        payload["repository_name"] = project.repository_name
+    if row.deployment_type == "remote_ai":
+        payload = dict(payload)
+        project = db.get(Project, row.project_id)
+        analysis = db.query(Analysis).filter(Analysis.project_id == row.project_id).first()
+        question = payload.get("question")
+        if (payload.get("operation") != "repository_question" or payload.get("project_id") != row.project_id
+                or project is None or analysis is None or not isinstance(question, str)
+                or not question.strip() or len(question) > 3000):
+            failure = "Repository AI job failed project, analysis, or question validation"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            db.commit()
+            return {"job": None}
+        ai_context = dict(analysis.analysis_result or {})
+        ai_context["repository_url"] = project.repository_url
+        payload["analysis"] = ai_context
+        payload["repository_url"] = project.repository_url
+        payload["repository_name"] = project.repository_name
     row.status = "RUNNING"
     details["started_at"] = datetime.now(timezone.utc).isoformat()
     details.setdefault("logs", []).append({"time": details["started_at"], "message": "Claimed by remote worker"})
@@ -216,16 +430,93 @@ def claim_job(db: Session = Depends(get_db)):
         # the active job here so a worker crash is still recoverable.
         db.add(WorkerHeartbeat(worker_id=settings.worker_id, details=heartbeat_details))
     project = db.get(Project, row.project_id)
-    if project and row.deployment_type != "remote_autoscaling":
+    if project and row.deployment_type not in {"remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}:
         project.status = "deploying"
     db.commit()
     return {"job": {"id": row.id, **payload}}
 
 
+@router.post("/jobs/{job_id}/workspace-update", dependencies=[Depends(_authenticate)])
+def workspace_update(job_id: int, update: WorkspaceUpdate, db: Session = Depends(get_db)):
+    row = db.get(Deployment, job_id)
+    heartbeat = db.get(WorkerHeartbeat, settings.worker_id)
+    if (row is None or row.deployment_type != "remote_analysis"
+            or row.status not in {"RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"}
+            or row.project_id != update.project_id
+            or (heartbeat.details or {}).get("active_job_id") != row.id):
+        raise HTTPException(status_code=409, detail="Workspace update does not match the active authenticated analysis job")
+    project = db.get(Project, row.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Analysis project no longer exists")
+    if update.operation == "project_status":
+        if update.status not in {"analyzing", "ready", "failed"}:
+            raise HTTPException(status_code=422, detail="Unsupported analysis project status")
+        project.status = update.status
+    elif update.operation == "pipeline_step":
+        allowed_names = {"Repository Analysis", "Repository Intelligence", "Security", "Docker", "Kubernetes", "Tests"}
+        if update.name not in allowed_names or update.status not in {"queued", "running", "completed", "failed", "warning", "skipped"}:
+            raise HTTPException(status_code=422, detail="Unsupported analysis pipeline update")
+        upsert_step(db, project.id, update.name, update.status, result=_redact(update.result or "") or None,
+                    error=_redact(update.error or "") or None)
+    elif update.operation == "analysis":
+        if not isinstance(update.analysis, dict):
+            raise HTTPException(status_code=422, detail="Analysis result is missing")
+        analysis = db.query(Analysis).filter(Analysis.project_id == project.id).first()
+        if analysis is None:
+            analysis = Analysis(project_id=project.id)
+            db.add(analysis)
+        analysis.language = update.analysis.get("language")
+        analysis.framework = update.analysis.get("framework")
+        analysis.package_manager = update.analysis.get("package_manager")
+        analysis.entrypoint = update.analysis.get("entrypoint")
+        analysis.test_command = update.analysis.get("test_command")
+        analysis.has_dockerfile = bool(update.analysis.get("has_dockerfile"))
+        if update.security_score is not None:
+            analysis.security_score = update.security_score
+        analysis.analysis_result = update.analysis
+    elif update.operation == "generated_files":
+        from pathlib import PurePosixPath
+        files = update.files
+        if not isinstance(files, dict) or len(files) > 100:
+            raise HTTPException(status_code=422, detail="Generated file payload is invalid")
+        size = 0
+        for name, content in files.items():
+            path = PurePosixPath(name)
+            if not name or "\\" in name or path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+                raise HTTPException(status_code=422, detail="Generated file path is invalid")
+            if not isinstance(content, str):
+                raise HTTPException(status_code=422, detail="Generated file content must be text")
+            size += len(content.encode("utf-8"))
+        if size > 8 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Generated files exceed the 8 MiB worker update limit")
+        db.query(GeneratedFile).filter(GeneratedFile.project_id == project.id).delete()
+        db.add_all([GeneratedFile(project_id=project.id, filename=name, content=content) for name, content in files.items()])
+    else:
+        raise HTTPException(status_code=422, detail="Unsupported workspace update operation")
+    details = dict(row.details or {})
+    logs = list(details.get("logs") or [])[-499:]
+    if update.operation == "pipeline_step":
+        message = f"{update.name}: {update.status}"
+        if update.result:
+            message += f" · {update.result[:300]}"
+        if update.error:
+            message += f" · {update.error[:300]}"
+    else:
+        message = {"project_status": f"Repository analysis {update.status}",
+                   "analysis": "Repository analysis results saved",
+                   "generated_files": f"Saved {len(update.files or {})} generated deployment file(s)"}.get(update.operation, "Worker update recorded")
+    logs.append({"time": datetime.now(timezone.utc).isoformat(), "message": _redact(message)})
+    details["logs"] = logs
+    row.details = details
+    db.commit()
+    return {"ok": True}
+
+
 @router.post("/jobs/{job_id}/progress", dependencies=[Depends(_authenticate)])
 def update_progress(job_id: int, update: ProgressUpdate, db: Session = Depends(get_db)):
     row = db.get(Deployment, job_id)
-    if row is None or row.deployment_type not in {"remote_staging", "remote_cleanup", "remote_autoscaling"}:
+    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}
+    if row is None or row.deployment_type not in supported:
         raise HTTPException(status_code=404, detail="Deployment job not found")
     if row.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
         return {"ok": True, "terminal": True}
@@ -235,7 +526,9 @@ def update_progress(job_id: int, update: ProgressUpdate, db: Session = Depends(g
     details["phase"] = update.status
     row.status = update.status
     row.details = details
-    if row.deployment_type != "remote_autoscaling":
+    if row.deployment_type == "remote_production":
+        upsert_step(db, row.project_id, "Production", "running", result=_redact(update.message))
+    elif row.deployment_type in {"remote_staging", "remote_cleanup"}:
         upsert_step(db, row.project_id, "Staging", "running", result=_redact(update.message))
     db.commit()
     return {"ok": True}
@@ -244,11 +537,33 @@ def update_progress(job_id: int, update: ProgressUpdate, db: Session = Depends(g
 @router.post("/jobs/{job_id}/complete", dependencies=[Depends(_authenticate)])
 def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db)):
     row = db.get(Deployment, job_id)
-    if row is None or row.deployment_type not in {"remote_staging", "remote_cleanup", "remote_autoscaling"}:
+    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}
+    if row is None or row.deployment_type not in supported:
         raise HTTPException(status_code=404, detail="Deployment job not found")
     if row.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
         return {"ok": True, "terminal": True}
     details = dict(row.details or {})
+    if row.deployment_type == "remote_production":
+        return _complete_remote_production(db, row, update, details)
+    if row.deployment_type in {"remote_analysis", "remote_ai"}:
+        details.pop("worker_payload", None)
+        details["result"] = update.result
+        details["failure_reason"] = _redact(update.failure_reason or "") if update.failure_reason else None
+        details["completed_at"] = datetime.now(timezone.utc).isoformat()
+        row.status = update.status
+        row.details = details
+        if row.deployment_type == "remote_analysis" and update.status == "FAILED":
+            project = db.get(Project, row.project_id)
+            if project:
+                project.status = "failed"
+            upsert_step(db, row.project_id, "Repository Analysis", "failed", error=details["failure_reason"] or "EC2 analysis failed")
+        heartbeat = db.get(WorkerHeartbeat, settings.worker_id)
+        if heartbeat and (heartbeat.details or {}).get("active_job_id") == row.id:
+            heartbeat_details = dict(heartbeat.details or {})
+            heartbeat_details.pop("active_job_id", None)
+            heartbeat.details = heartbeat_details
+        db.commit()
+        return {"ok": True}
     details.pop("worker_payload", None)
     details["result"] = update.result
     details["image"] = update.result.get("image")

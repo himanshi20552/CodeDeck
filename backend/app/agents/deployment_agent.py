@@ -1016,7 +1016,15 @@ def deploy_green(
 
         deploy_name = f"{app_name}-green"
         support_files: dict[str, str] = {}
-        database_manifest = generate_database_manifest(app_name, database) if database else None
+        remote_target = deployment_target() in {"remote", "k3s"}
+        database_manifest = generate_database_manifest(app_name, database) if database and not remote_target else None
+        if database and remote_target:
+            database_status = k8s_svc.get_deployment_status(f"{app_name}-db", namespace=namespace)
+            if not database_status.get("ready"):
+                raise RuntimeError(
+                    "Production promotion requires an existing healthy production database. "
+                    "CodeDeck will not create or replace an ephemeral database in the production namespace."
+                )
         if database_manifest:
             support_files["database.yaml"] = database_manifest
         for dependency in staging_dependencies:

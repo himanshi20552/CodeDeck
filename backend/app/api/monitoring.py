@@ -104,7 +104,7 @@ def monitoring_dashboard(
 
     events_query = db.query(MonitoringEvent)
     alerts_query = db.query(MonitoringAlert)
-    deployments_query = db.query(Deployment)
+    deployments_query = db.query(Deployment).filter(Deployment.deployment_type.notin_(["remote_analysis", "remote_ai"]))
     if effective_project_id is not None:
         events_query = events_query.filter(MonitoringEvent.project_id == effective_project_id)
         alerts_query = alerts_query.filter((MonitoringAlert.project_id == effective_project_id) | (MonitoringAlert.project_id.is_(None)))

@@ -14,3 +14,4 @@ class DeployMindState(TypedDict, total=False):
     validation_result: dict
     errors: list
     status: str
+    remote_worker: bool

@@ -19,6 +19,8 @@ except ImportError:  # pragma: no cover
 
 import logging
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
 
@@ -26,7 +28,6 @@ from app.agents.docker_agent import generate_dockerfile
 from app.agents.kubernetes_agent import generate_kubernetes
 from app.agents.repository_agent import analyze_repository
 from app.agents.security_agent import run_security_scan
-from app.agents.testing_agent import run_tests
 from app.agents.validate import validate_configuration, validate_dockerfile
 from app.core.config import settings
 from app.db.database import SessionLocal
@@ -36,16 +37,33 @@ from app.services.github import cleanup_repository, clone_repository, repository
 from app.services.deployment_contract import build_deployment_contract
 from app.services.pipeline import upsert_step
 from app.services.observability import measured
-from app.services.repository_ai import (
-    build_repository_index,
-    evaluate_repository_index,
-    generate_deployment_recommendation,
-)
+from app.services.repository_ai import build_repository_index, evaluate_repository_index, generate_deployment_recommendation
 
 logger = logging.getLogger("deploymind")
+_worker_persistence_sink: ContextVar[object | None] = ContextVar("worker_persistence_sink", default=None)
+
+
+@contextmanager
+def worker_persistence(sink):
+    """Route graph persistence through the authenticated worker control API."""
+    token = _worker_persistence_sink.set(sink)
+    try:
+        yield
+    finally:
+        _worker_persistence_sink.reset(token)
+
+
+def _persist_remote(operation: str, project_id: int, **values) -> bool:
+    sink = _worker_persistence_sink.get()
+    if sink is None:
+        return False
+    sink({"operation": operation, "project_id": project_id, **values})
+    return True
 
 
 def _save_analysis(project_id: int, analysis: dict, security_score: int | None = None) -> None:
+    if _persist_remote("analysis", project_id, analysis=analysis, security_score=security_score):
+        return
     db = SessionLocal()
     try:
         row = db.query(Analysis).filter(Analysis.project_id == project_id).first()
@@ -67,6 +85,8 @@ def _save_analysis(project_id: int, analysis: dict, security_score: int | None =
 
 
 def _set_project_status(project_id: int, status: str) -> None:
+    if _persist_remote("project_status", project_id, status=status):
+        return
     db = SessionLocal()
     try:
         project = db.get(Project, project_id)
@@ -78,6 +98,8 @@ def _set_project_status(project_id: int, status: str) -> None:
 
 
 def _mark_step(project_id: int, name: str, status: str, result: str | None = None, error: str | None = None) -> None:
+    if _persist_remote("pipeline_step", project_id, name=name, status=status, result=result, error=error):
+        return
     db = SessionLocal()
     try:
         upsert_step(db, project_id, name, status, result=result, error=error)
@@ -86,6 +108,8 @@ def _mark_step(project_id: int, name: str, status: str, result: str | None = Non
 
 
 def _save_files(project_id: int, files: dict[str, str]) -> None:
+    if _persist_remote("generated_files", project_id, files=files):
+        return
     db = SessionLocal()
     try:
         db.query(GeneratedFile).filter(GeneratedFile.project_id == project_id).delete()
@@ -110,6 +134,8 @@ def clone_and_analyze(state: DeployMindState) -> DeployMindState:
     dest = Path(settings.workspace_dir) / f"project_{project_id}"
 
     _mark_step(project_id, "Repository Analysis", "running")
+    _mark_step(project_id, "Repository Intelligence", "skipped", result="Advanced indexing and evaluation are available on demand; they are not run for every repository.")
+    _mark_step(project_id, "Tests", "skipped", result="Automated repository tests are not run by CodeDeck because supported commands vary by project.")
     _set_project_status(project_id, "analyzing")
     errors = list(state.get("errors") or [])
 
@@ -158,71 +184,6 @@ def clone_and_analyze(state: DeployMindState) -> DeployMindState:
         }
 
 
-def run_tests_node(state: DeployMindState) -> DeployMindState:
-    project_id = state["project_id"]
-    repo_path = state.get("repository_path") or ""
-    analysis = state.get("analysis") or {}
-    errors = list(state.get("errors") or [])
-
-    _mark_step(project_id, "Tests", "running")
-    try:
-        result = run_tests(repo_path, analysis)
-        payload = result.model_dump()
-
-        if result.status == "passed":
-            _mark_step(project_id, "Tests", "completed", result=result.message)
-        elif result.skipped:
-            _mark_step(project_id, "Tests", "completed", result=result.message)
-        else:
-            _mark_step(project_id, "Tests", "failed", result=result.message, error=result.message)
-            errors.append({"step": "tests", "message": result.message})
-
-        merged = {**analysis, "test_result": payload}
-        _save_analysis(project_id, merged)
-        return {
-            **state,
-            "analysis": merged,
-            "test_result": payload,
-            "errors": errors,
-            "status": "tests_done",
-        }
-    except Exception as exc:
-        logger.exception("tests node failed")
-        _mark_step(project_id, "Tests", "failed", error=str(exc))
-        errors.append({"step": "tests", "message": str(exc)})
-        return {**state, "errors": errors, "status": "tests_done"}
-
-
-def repository_intelligence_node(state: DeployMindState) -> DeployMindState:
-    project_id = state["project_id"]
-    repo_path = state.get("repository_path") or ""
-    analysis = dict(state.get("analysis") or {})
-    errors = list(state.get("errors") or [])
-
-    _mark_step(project_id, "Repository Intelligence", "running")
-    try:
-        metadata = build_repository_index(repo_path, project_id, state.get("repository_url") or "")
-        analysis["repository_index"] = metadata.model_dump()
-        recommendation = generate_deployment_recommendation(project_id, analysis)
-        analysis["deployment_recommendation"] = recommendation.model_dump()
-        evaluation = evaluate_repository_index(project_id, analysis)
-        analysis["evaluation_result"] = evaluation.model_dump()
-        _save_analysis(project_id, analysis)
-        _mark_step(
-            project_id,
-            "Repository Intelligence",
-            "completed",
-            result=f"Indexed {metadata.file_count} files into {metadata.chunk_count} chunks",
-        )
-        return {**state, "analysis": analysis, "errors": errors, "status": "repository_intelligence_done"}
-    except Exception as exc:
-        logger.exception("repository intelligence node failed")
-        msg = str(exc)
-        errors.append({"step": "repository_intelligence", "message": msg})
-        _mark_step(project_id, "Repository Intelligence", "warning", result="Repository intelligence skipped", error=msg)
-        return {**state, "analysis": analysis, "errors": errors, "status": "repository_intelligence_done"}
-
-
 def security_scan_node(state: DeployMindState) -> DeployMindState:
     project_id = state["project_id"]
     repo_path = state.get("repository_path") or ""
@@ -251,6 +212,31 @@ def security_scan_node(state: DeployMindState) -> DeployMindState:
         _mark_step(project_id, "Security", "failed", error=str(exc))
         errors.append({"step": "security", "message": str(exc)})
         return {**state, "errors": errors, "status": "security_done"}
+
+
+def repository_intelligence_node(state: DeployMindState) -> DeployMindState:
+    project_id = state["project_id"]
+    repo_path = state.get("repository_path") or ""
+    analysis = dict(state.get("analysis") or {})
+    errors = list(state.get("errors") or [])
+    _mark_step(project_id, "Repository Intelligence", "running")
+    try:
+        metadata = build_repository_index(repo_path, project_id, state.get("repository_url") or "")
+        analysis["repository_index"] = metadata.model_dump()
+        recommendation = generate_deployment_recommendation(project_id, analysis)
+        analysis["deployment_recommendation"] = recommendation.model_dump()
+        evaluation = evaluate_repository_index(project_id, analysis)
+        analysis["evaluation_result"] = evaluation.model_dump()
+        _save_analysis(project_id, analysis)
+        _mark_step(project_id, "Repository Intelligence", "completed",
+                   result=f"Indexed {metadata.file_count} files into {metadata.chunk_count} chunks on the EC2 worker")
+        return {**state, "analysis": analysis, "errors": errors, "status": "repository_intelligence_done"}
+    except Exception as exc:
+        logger.exception("repository intelligence worker stage failed")
+        message = str(exc)
+        errors.append({"step": "repository_intelligence", "message": message})
+        _mark_step(project_id, "Repository Intelligence", "warning", result="Repository intelligence unavailable", error=message)
+        return {**state, "analysis": analysis, "errors": errors, "status": "repository_intelligence_done"}
 
 
 def generate_docker_node(state: DeployMindState) -> DeployMindState:
@@ -340,6 +326,8 @@ def generate_kubernetes_node(state: DeployMindState) -> DeployMindState:
 def after_analyze(state: DeployMindState) -> str:
     if state.get("status") == "failed":
         return "end"
+    if state.get("remote_worker"):
+        return "intelligence"
     return "continue"
 
 
@@ -353,7 +341,6 @@ def build_workflow():
     graph = StateGraph(DeployMindState)
     graph.add_node("analyze_repository", clone_and_analyze)
     graph.add_node("repository_intelligence", repository_intelligence_node)
-    graph.add_node("run_tests", run_tests_node)
     graph.add_node("security_scan", security_scan_node)
     graph.add_node("generate_docker", generate_docker_node)
     graph.add_node("generate_kubernetes", generate_kubernetes_node)
@@ -362,10 +349,9 @@ def build_workflow():
     graph.add_conditional_edges(
         "analyze_repository",
         after_analyze,
-        {"continue": "repository_intelligence", "end": END},
+        {"continue": "security_scan", "intelligence": "repository_intelligence", "end": END},
     )
-    graph.add_edge("repository_intelligence", "run_tests")
-    graph.add_edge("run_tests", "security_scan")
+    graph.add_edge("repository_intelligence", "security_scan")
     graph.add_edge("security_scan", "generate_docker")
     graph.add_conditional_edges(
         "generate_docker",
@@ -380,18 +366,19 @@ workflow = build_workflow()
 
 
 @measured("analysis")
-def run_analysis_workflow(project_id: int, repository_url: str, repository_name: str = "") -> DeployMindState:
+def run_analysis_workflow(project_id: int, repository_url: str, repository_name: str = "", persistence_sink=None) -> DeployMindState:
     dest = Path(settings.workspace_dir) / f"project_{project_id}"
     try:
-        final = workflow.invoke(
-            {
-                "project_id": project_id,
-                "repository_url": repository_url,
-                "repository_name": repository_name,
-                "errors": [],
-                "status": "started",
-            }
-        )
+        initial_state = {
+            "project_id": project_id, "repository_url": repository_url,
+            "repository_name": repository_name, "errors": [], "status": "started",
+            "remote_worker": persistence_sink is not None,
+        }
+        if persistence_sink is None:
+            final = workflow.invoke(initial_state)
+        else:
+            with worker_persistence(persistence_sink):
+                final = workflow.invoke(initial_state)
         return final
     finally:
         cleanup_repository(dest)

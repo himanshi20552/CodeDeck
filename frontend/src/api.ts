@@ -136,6 +136,33 @@ export type RepositoryAnswer = {
   retrieval_latency_ms?: number;
 };
 
+type WorkerJobStatus = {
+  id: number;
+  status: string;
+  result: Record<string, unknown> | null;
+  failure_reason: string | null;
+  message: string | null;
+};
+
+const wait = (milliseconds: number) => new Promise(resolve => window.setTimeout(resolve, milliseconds));
+
+async function waitForWorkerJob<T>(projectId: number, jobId: number, onProgress?: (message: string) => void): Promise<T> {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  while (Date.now() < deadline) {
+    const job = await request<WorkerJobStatus>(`/api/projects/${projectId}/jobs/${jobId}`);
+    if (job.message) onProgress?.(job.message);
+    if (job.status === 'SUCCEEDED') {
+      if (job.result == null) throw new Error(job.message || 'EC2 worker completed without a result.');
+      return job.result as T;
+    }
+    if (['FAILED', 'CANCELLED'].includes(job.status)) {
+      throw new Error(job.failure_reason || 'EC2 worker could not complete this operation.');
+    }
+    await wait(2500);
+  }
+  throw new Error('The EC2 worker operation is taking longer than expected. Check Activity for its latest status.');
+}
+
 export type EvaluationItem = {
   question: string;
   expected: string;
@@ -228,7 +255,14 @@ export const getSystemStatus = () => request<SystemStatus>('/api/system/status')
 export const listProjects = () => request<Project[]>('/api/projects');
 export const createProject = (repository_url: string) => request<Project>('/api/projects', { method: 'POST', body: JSON.stringify({ repository_url }) });
 export const getProject = (id: number) => request<Project>(`/api/projects/${id}`);
-export const startAnalysis = (id: number) => request<Analysis>(`/api/projects/${id}/analyze`, { method: 'POST' });
+export const startAnalysis = async (id: number, onProgress?: (message: string) => void): Promise<Analysis> => {
+  const response = await request<Analysis | { status: string; job_id: number; message: string }>(`/api/projects/${id}/analyze`, { method: 'POST' });
+  if ('analysis_result' in response) return response;
+  await waitForWorkerJob(id, response.job_id, onProgress);
+  const analysis = await getAnalysis(id);
+  if (!analysis) throw new Error('The EC2 worker completed without saving an analysis result.');
+  return analysis;
+};
 export const getAnalysis = (id: number) => request<Analysis | null>(`/api/projects/${id}/analysis`);
 export const getPipeline = (id: number) => request<PipelineStep[]>(`/api/projects/${id}/pipeline`);
 export const getReleaseWorkflow = (id: number) => request<ReleaseWorkflow>(`/api/projects/${id}/workflow`);
@@ -242,7 +276,11 @@ export const getMonitoringDashboard = (filters: { project_id?: number | null; de
   return request<MonitoringDashboard>(`/api/monitoring${query ? `?${query}` : ''}`);
 };
 export const getFiles = (id: number) => request<GeneratedFile[]>(`/api/projects/${id}/files`);
-export const askRepositoryQuestion = (id: number, question: string) => request<RepositoryAnswer>(`/api/projects/${id}/qa`, { method: 'POST', body: JSON.stringify({ question }) });
+export const askRepositoryQuestion = async (id: number, question: string, onProgress?: (message: string) => void): Promise<RepositoryAnswer> => {
+  const response = await request<RepositoryAnswer | { status: string; job_id: number; message: string }>(`/api/projects/${id}/qa`, { method: 'POST', body: JSON.stringify({ question }) });
+  if ('answer' in response) return response;
+  return waitForWorkerJob<RepositoryAnswer>(id, response.job_id, onProgress);
+};
 export const getEvaluation = (id: number) => request<Evaluation>(`/api/projects/${id}/evaluation`);
 export const runAiTests = (id: number) => request<GeneratedTestRun>(`/api/projects/${id}/ai-tests`, { method: 'POST' });
 export const deployStaging = (id: number, target = 'remote') => request<{ status: string; message: string; deployment_id?: number }>(`/api/projects/${id}/deploy/staging`, { method: 'POST', body: JSON.stringify({ target }) });

@@ -1,22 +1,21 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   askRepositoryQuestion, cancelStaging, cleanupDeployment, configureAutoscaling, disableAutoscaling, getAutoscaling, clearProjectWorkspace, deleteProject, createProject,
-  deployProduction, deployStaging, getAnalysis, getEvaluation,
-  getFiles, getHealth, getMonitoringDashboard, getPipeline, getProject, getReleaseWorkflow, getSystemStatus,
-  listDeployments, listProjects, runAiTests,
+  deployProduction, deployStaging, getAnalysis,
+  getFiles, getHealth, getMonitoringDashboard, getPipeline, getProject, getSystemStatus,
+  listDeployments, listProjects,
   startAnalysis,
-  type Analysis, type Deployment, type Evaluation, type GeneratedFile,
-  type GeneratedTestRun, type PipelineStep, type Project,
-  type RepositoryAnswer, type ReleaseWorkflow, type MonitoringDashboard, type SystemStatus, type AutoscalingConfiguration, type AutoscalingStatus,
+  type Analysis, type Deployment, type GeneratedFile,
+  type PipelineStep, type Project,
+  type RepositoryAnswer, type MonitoringDashboard, type SystemStatus, type AutoscalingConfiguration, type AutoscalingStatus,
 } from './api'
 
 // ─── helpers ───────────────────────────────────────────────────────────────
 
-type Page = 'overview' | 'release' | 'monitoring' | 'repository' | 'assistant' | 'intelligence' | 'testing' | 'docker' | 'kubernetes' | 'logs' | 'settings'
+type Page = 'overview' | 'monitoring' | 'repository' | 'assistant' | 'docker' | 'kubernetes' | 'logs'
 
 const PIPELINE_STEPS = [
-  'Repository Analysis', 'Repository Intelligence', 'Tests',
-  'Security', 'Docker', 'Kubernetes', 'Staging',
+  'Repository Analysis', 'Security', 'Docker', 'Kubernetes', 'Staging',
 ]
 
 function statusColor(s: string) {
@@ -41,14 +40,6 @@ function stepIcon(s: string) {
   return '○'
 }
 
-function formatDuration(seconds: number | null | undefined) {
-  if (seconds == null || !Number.isFinite(seconds)) return 'Not recorded'
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const remainder = seconds % 60
-  return minutes < 60 ? `${minutes}m ${remainder}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-}
-
 function formatWorkflowTime(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString() : 'Not recorded'
 }
@@ -61,18 +52,6 @@ function formatBytes(value: number | null | undefined) {
   let index = 0
   while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++ }
   return `${amount.toFixed(1)} ${units[index]}`
-}
-
-function workflowStatusClass(status: string) {
-  switch (status) {
-    case 'Completed': return 'border-emerald-700/50 bg-emerald-950/20 text-emerald-300'
-    case 'Running': return 'border-sky-700/50 bg-sky-950/20 text-sky-300'
-    case 'Queued': return 'border-amber-700/50 bg-amber-950/20 text-amber-300'
-    case 'Failed': return 'border-red-700/50 bg-red-950/20 text-red-300'
-    case 'Blocked': return 'border-orange-800/50 bg-orange-950/20 text-orange-300'
-    case 'Skipped': return 'border-zinc-700 bg-zinc-900 text-zinc-400'
-    default: return 'border-zinc-800 bg-zinc-900/50 text-zinc-500'
-  }
 }
 
 function friendlyError(message: string) {
@@ -203,7 +182,6 @@ export default function App() {
   const [selected, setSelected] = useState<Project | null>(null)
   const [analysis, setAnalysis] = useState<Analysis | null>(null)
   const [pipeline, setPipeline] = useState<PipelineStep[]>([])
-  const [releaseWorkflow, setReleaseWorkflow] = useState<ReleaseWorkflow | null>(null)
   const [monitoringData, setMonitoringData] = useState<MonitoringDashboard | null>(null)
   const [monitoringProjectFilter, setMonitoringProjectFilter] = useState('all')
   const [monitoringDeploymentFilter, setMonitoringDeploymentFilter] = useState('all')
@@ -219,8 +197,6 @@ export default function App() {
   const [autoscalingError, setAutoscalingError] = useState<string | null>(null)
   const [qaResult, setQaResult] = useState<RepositoryAnswer | null>(null)
   const [question, setQuestion] = useState('What framework does this project use?')
-  const [evaluation, setEvaluation] = useState<Evaluation | null>(null)
-  const [aiTests, setAiTests] = useState<GeneratedTestRun | null>(null)
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null)
   const [deploymentTarget, setDeploymentTarget] = useState('remote')
   const [apiOk, setApiOk] = useState<boolean | null>(null)
@@ -229,8 +205,7 @@ export default function App() {
   const [cancelingStaging, setCancelingStaging] = useState(false)
   const [deployingProd, setDeployingProd] = useState(false)
   const [askingQuestion, setAskingQuestion] = useState(false)
-  const [runningAiTests, setRunningAiTests] = useState(false)
-  const [loadingEval, setLoadingEval] = useState(false)
+  const [workerProgress, setWorkerProgress] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [logs, setLogs] = useState<Array<{ tag: string; text: string; ts: string }>>([])
   const selectedProjectId = useRef<number | null>(null)
@@ -239,7 +214,7 @@ export default function App() {
   const autoscalingDeploymentId = deployments.find(d => ['remote_staging', 'staging', 'production_green'].includes(d.deployment_type) && ['SUCCEEDED', 'healthy', 'staging_healthy', 'production_healthy', 'awaiting_approval'].includes(d.status))?.id ?? null
 
   useEffect(() => {
-    if (!selected || autoscalingDeploymentId == null) { setAutoscalingStatus(null); return }
+    if (page !== 'kubernetes' || !selected || autoscalingDeploymentId == null) { setAutoscalingStatus(null); return }
     let stopped = false
     const load = () => getAutoscaling(selected.id, autoscalingDeploymentId).then(data => {
       if (stopped) return
@@ -252,9 +227,9 @@ export default function App() {
       }
     }).catch(err => { if (!stopped) setAutoscalingError(err instanceof Error ? err.message : 'Autoscaling status unavailable') })
     void load()
-    const timer = window.setInterval(() => void load(), 10000)
+    const timer = window.setInterval(() => void load(), 30000)
     return () => { stopped = true; window.clearInterval(timer) }
-  }, [selected?.id, autoscalingDeploymentId])
+  }, [page, selected?.id, autoscalingDeploymentId])
 
   const log = (tag: string, text: string) =>
     setLogs(p => [...p.slice(-500), { tag, text, ts: new Date().toLocaleTimeString() }])
@@ -273,7 +248,7 @@ export default function App() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       getSystemStatus().then(setSystemStatus).catch(() => setSystemStatus(null))
-    }, 15000)
+    }, 60000)
     return () => window.clearInterval(timer)
   }, [])
 
@@ -295,21 +270,26 @@ export default function App() {
         return
       }
       try {
-        await loadProject(selected)
+        const fresh = await getProject(selected.id)
+        if (selectedProjectId.current !== selected.id) return
+        setSelected(fresh)
+        setProjects(current => current.map(project => project.id === fresh.id ? fresh : project))
+        const operationActive = ['deploying', 'staging_cancel_requested', 'deploying_green', 'analyzing'].includes(fresh.status)
+        if (!operationActive) {
+          await loadProject(fresh)
+          return
+        }
       } catch (err) {
         setError(`Could not refresh operation status: ${String((err as Error).message || err)}`)
       }
-      if (!stopped) timer = setTimeout(poll, 3000)
+      if (!stopped) timer = setTimeout(poll, 6000)
     }
-    timer = setTimeout(poll, 3000)
+    timer = setTimeout(poll, 6000)
     return () => { stopped = true; clearTimeout(timer) }
   }, [selected?.id, selected?.status])
 
   // Sync sub-results from analysis_result
   useEffect(() => {
-    const extra = (analysis?.analysis_result ?? {}) as Record<string, unknown>
-    setEvaluation((extra.evaluation_result as Evaluation | undefined) ?? null)
-    setAiTests((extra.ai_test_result as GeneratedTestRun | undefined) ?? null)
     setQaResult(null)
   }, [selected?.id, analysis?.created_at])
 
@@ -317,13 +297,12 @@ export default function App() {
     if (isManual) setError(null)
     selectedProjectId.current = project.id
     setSelected(project)
-    const [a, steps, fresh, generated, deps, workflow] = await Promise.all([
+    const [a, steps, fresh, generated, deps] = await Promise.all([
       getAnalysis(project.id),
       getPipeline(project.id),
       getProject(project.id),
       getFiles(project.id),
       listDeployments(project.id),
-      getReleaseWorkflow(project.id),
     ])
     if (selectedProjectId.current !== project.id) return
     setAnalysis(a)
@@ -335,7 +314,6 @@ export default function App() {
       return generated.some(f => f.filename === prev) ? prev : generated[0]?.filename ?? null
     })
     setDeployments(deps)
-    setReleaseWorkflow(workflow)
     setProjects(prev => prev.map(p => p.id === fresh.id ? fresh : p))
   }
 
@@ -371,7 +349,7 @@ export default function App() {
       await loadMonitoring()
     }
     void refresh()
-    timer = setInterval(refresh, 15000)
+    timer = setInterval(refresh, 30000)
     return () => { closed = true; clearInterval(timer) }
   }, [page, monitoringProjectFilter, monitoringDeploymentFilter, monitoringTimeFilter])
 
@@ -381,21 +359,24 @@ export default function App() {
       : selected
     if (!target) { setMonitoringError('Choose a project before starting analysis.'); return }
     setBusy(true)
+    setWorkerProgress('Queueing repository analysis on the EC2 worker…')
     setMonitoringError(null)
     try {
-      await startAnalysis(target.id)
+      await startAnalysis(target.id, setWorkerProgress)
       await loadProject(target)
       await loadMonitoring()
     } catch (err) {
       setMonitoringError(err instanceof Error ? err.message : 'Analysis could not be started')
     } finally {
       setBusy(false)
+      setWorkerProgress(null)
     }
   }
 
   async function onAnalyze(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
+    setWorkerProgress('Queueing repository analysis on the EC2 worker…')
     setError(null)
     log('Analysis', `Starting analysis for ${url}`)
     try {
@@ -404,18 +385,17 @@ export default function App() {
       setSelected(project)
       setProjects(prev => [project, ...prev.filter(p => p.id !== project.id)])
       log('Analysis', 'Repository cloned — running pipeline…')
-      const result = await startAnalysis(project.id)
+      const result = await startAnalysis(project.id, setWorkerProgress)
       setAnalysis(result)
-      const [steps, fresh, generated, deps, workflow] = await Promise.all([
+      const [steps, fresh, generated, deps] = await Promise.all([
         getPipeline(project.id), getProject(project.id),
-        getFiles(project.id), listDeployments(project.id), getReleaseWorkflow(project.id),
+        getFiles(project.id), listDeployments(project.id),
       ])
       setPipeline(steps)
       setSelected(fresh)
       setFiles(generated)
       setSelectedFile(generated[0]?.filename ?? null)
       setDeployments(deps)
-      setReleaseWorkflow(workflow)
       setProjects(prev => prev.map(p => p.id === fresh.id ? fresh : p))
       log('Analysis', `Done — ${result.language} / ${result.framework}`)
     } catch (err) {
@@ -425,6 +405,7 @@ export default function App() {
       if (selected) getPipeline(selected.id).then(setPipeline).catch(() => undefined)
     } finally {
       setBusy(false)
+      setWorkerProgress(null)
     }
   }
 
@@ -432,10 +413,11 @@ export default function App() {
     e.preventDefault()
     if (!selected || !question.trim()) return
     setAskingQuestion(true)
+    setWorkerProgress('Sending your question to the EC2 worker…')
     setError(null)
     log('Q&A', `Question: ${question}`)
     try {
-      const result = await askRepositoryQuestion(selected.id, question.trim())
+      const result = await askRepositoryQuestion(selected.id, question.trim(), setWorkerProgress)
       setQaResult(result)
       log('Q&A', `Answer received (${result.sources.length} sources)`)
     } catch (err) {
@@ -444,27 +426,7 @@ export default function App() {
       log('Q&A', `ERROR: ${msg}`)
     } finally {
       setAskingQuestion(false)
-    }
-  }
-
-  async function onRunAiTests() {
-    if (!selected) return
-    setRunningAiTests(true)
-    setError(null)
-    log('Testing', 'Running AI-generated tests…')
-    try {
-      const result = await runAiTests(selected.id)
-      setAiTests(result)
-      const [latest, steps] = await Promise.all([getAnalysis(selected.id), getPipeline(selected.id)])
-      setAnalysis(latest)
-      setPipeline(steps)
-      log('Testing', `AI tests ${result.status}: ${result.message}`)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI tests failed'
-      setError(msg)
-      log('Testing', `ERROR: ${msg}`)
-    } finally {
-      setRunningAiTests(false)
+      setWorkerProgress(null)
     }
   }
 
@@ -475,13 +437,12 @@ export default function App() {
     log('Docker/K8s', 'Starting staging deployment…')
     try {
       await deployStaging(selected.id, deploymentTarget)
-      const [steps, fresh, deps, workflow] = await Promise.all([
-        getPipeline(selected.id), getProject(selected.id), listDeployments(selected.id), getReleaseWorkflow(selected.id),
+      const [steps, fresh, deps] = await Promise.all([
+        getPipeline(selected.id), getProject(selected.id), listDeployments(selected.id),
       ])
       setPipeline(steps)
       setSelected(fresh)
       setDeployments(deps)
-      setReleaseWorkflow(workflow)
       setProjects(prev => prev.map(p => p.id === fresh.id ? fresh : p))
       log('Docker/K8s', 'Staging deployment initiated (running in background)')
     } catch (err) {
@@ -501,10 +462,9 @@ export default function App() {
     try {
       const result = await cancelStaging(selected.id)
       log('Docker/K8s', result.message)
-      const [steps, fresh, workflow] = await Promise.all([getPipeline(selected.id), getProject(selected.id), getReleaseWorkflow(selected.id)])
+      const [steps, fresh] = await Promise.all([getPipeline(selected.id), getProject(selected.id)])
       setPipeline(steps)
       setSelected(fresh)
-      setReleaseWorkflow(workflow)
       setProjects(prev => prev.map(p => p.id === fresh.id ? fresh : p))
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to cancel staging'
@@ -512,22 +472,6 @@ export default function App() {
       log('Docker/K8s', `Cancellation error: ${msg}`)
     } finally {
       setCancelingStaging(false)
-    }
-  }
-
-  async function onRefreshEval() {
-    if (!selected) return
-    setLoadingEval(true)
-    try {
-      const result = await getEvaluation(selected.id)
-      setEvaluation(result)
-      const latest = await getAnalysis(selected.id)
-      setAnalysis(latest)
-      log('Intelligence', `Evaluation: ${result.retrieval_accuracy}% accuracy`)
-    } catch (err) {
-      log('Intelligence', `Evaluation error: ${err instanceof Error ? err.message : err}`)
-    } finally {
-      setLoadingEval(false)
     }
   }
 
@@ -540,8 +484,8 @@ export default function App() {
       const result = await deployProduction(selected.id)
       log('Release', result.message || `Approval request ${result.status}`)
       window.alert(result.message || `Approval request ${result.status}`)
-      const [fresh, workflow] = await Promise.all([getProject(selected.id), getReleaseWorkflow(selected.id)])
-      setSelected(fresh); setReleaseWorkflow(workflow)
+      const fresh = await getProject(selected.id)
+      setSelected(fresh)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Approval request could not be submitted'
       setError(message)
@@ -554,13 +498,6 @@ export default function App() {
   // ── derived ─────────────────────────────────────────────────────────────
   const pipelineMap = Object.fromEntries(pipeline.map(s => [s.name, s]))
   const extra = (analysis?.analysis_result ?? {}) as Record<string, unknown>
-  const recommendation = extra.deployment_recommendation as {
-    summary?: string; potential_issues?: string[]; recommendation?: string[]
-  } | undefined
-  const testResult = extra.test_result as Record<string, unknown> | undefined
-  const securityResult = extra.security_result as {
-    findings?: Array<{ severity: string; file: string; message: string }>; summary?: string
-  } | undefined
   const dockerResult = extra.docker_result as { message?: string; dockerfile?: string } | undefined
   const deploymentContract = extra.deployment_contract as {
     status?: string; target?: string; preview_path?: string; entrypoint?: string | null; summary?: string
@@ -582,17 +519,13 @@ export default function App() {
 
   // ── sidebar ─────────────────────────────────────────────────────────────
   const NAV: { id: Page; label: string; icon: string }[] = [
-    { id: 'overview', label: 'Overview', icon: '⬡' },
-    { id: 'release', label: 'Release Workflow', icon: '⇢' },
-    { id: 'monitoring', label: 'Monitoring', icon: '◉' },
-    { id: 'repository', label: 'Repository', icon: '⎇' },
-    { id: 'assistant', label: 'AI Assistant', icon: '◈' },
-    { id: 'intelligence', label: 'Intelligence', icon: '◉' },
-    { id: 'testing', label: 'Testing', icon: '◻' },
-    { id: 'docker', label: 'Docker', icon: '▣' },
-    { id: 'kubernetes', label: 'Kubernetes', icon: '⬡' },
-    { id: 'logs', label: 'Logs', icon: '≡' },
-    { id: 'settings', label: 'Settings', icon: '⌗' },
+    { id: 'overview', label: 'Dashboard', icon: '⌂' },
+    { id: 'repository', label: 'Repository', icon: '⌘' },
+    { id: 'docker', label: 'Build', icon: '▣' },
+    { id: 'kubernetes', label: 'Deployments', icon: '⇧' },
+    { id: 'monitoring', label: 'App health', icon: '◉' },
+    { id: 'assistant', label: 'AI Assistant', icon: '✦' },
+    { id: 'logs', label: 'Activity', icon: '≡' },
   ]
 
   return (
@@ -668,7 +601,9 @@ export default function App() {
               </span>
             )}
             {selected && (
-              <div className="flex gap-2">
+              <details className="relative">
+                <summary className="cursor-pointer rounded border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300">Project actions</summary>
+                <div className="absolute right-0 z-20 mt-2 flex min-w-48 flex-col gap-1 rounded border border-zinc-700 bg-white p-2 shadow-lg">
                 <button className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800" onClick={async () => {
                   if (!window.confirm('Clear the cloned repository and temporary deployment copies? Analysis results, generated files, deployment history, and Kubernetes resources will remain.')) return
                   setError(null)
@@ -700,11 +635,11 @@ export default function App() {
                     window.alert(result.message)
                     setSelected(null)
                     setAnalysis(null); setFiles([]); setDeployments([])
-                    setReleaseWorkflow(null)
                     setProjects(await listProjects())
                   } catch (err) { setError(err instanceof Error ? err.message : 'Project deletion failed') }
                 }}>Delete Project</button>
-              </div>
+                </div>
+              </details>
             )}
             {selected && files.length > 0 && (
               <>
@@ -722,6 +657,12 @@ export default function App() {
 
         {/* Page content */}
         <main className="flex-1 overflow-y-auto p-6">
+          {workerProgress && (
+            <div role="status" className="mb-4 flex items-center gap-3 rounded border border-violet-200 bg-violet-50 px-4 py-3 text-sm text-zinc-900">
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-violet-600" />
+              <span className="min-w-0 truncate font-semibold">{workerProgress}</span>
+            </div>
+          )}
           {error && (
             <div className="mb-4 rounded border border-red-700/50 bg-red-950/40 px-4 py-3 text-sm text-red-300">
               <span className="font-semibold">Action needed: </span>{friendlyError(error)}
@@ -806,8 +747,8 @@ export default function App() {
             <div className="space-y-6 max-w-[90rem]">
               <div className="flex flex-wrap items-end justify-between gap-4">
                 <div>
-                  <SectionTitle>CodeDeck Monitoring</SectionTitle>
-                  <p className="text-[11px] text-zinc-500">Repository activity uses Watchdog. Kubernetes health and metrics use Kubernetes APIs and Metrics Server when available.</p>
+              <SectionTitle>Application health</SectionTitle>
+                  <p className="text-[11px] text-zinc-500">Health for CodeDeck deployments: rollout readiness, pods, restarts, resource use and alerts. Repository file activity is shown separately from Kubernetes health.</p>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <label className="text-[10px] text-zinc-500">Project
@@ -855,10 +796,10 @@ export default function App() {
 
                   <div className="grid gap-5 xl:grid-cols-2">
                     <section className="rounded border border-zinc-800 bg-zinc-900/40 p-4">
-                      <div className="mb-3 flex flex-wrap items-center justify-between gap-3"><SectionTitle>Repository File Activity</SectionTitle>
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-3"><SectionTitle>Repository workspace activity</SectionTitle>
                         {(monitoringProjectFilter !== 'all' || selected) && <button disabled={busy} onClick={() => void onManualReanalysis()} className="rounded border border-sky-800 px-3 py-1.5 text-[10px] text-sky-300 hover:bg-sky-950/40 disabled:opacity-50">{busy ? 'Analysis running…' : 'Run fresh analysis'}</button>}
                       </div>
-                      <p className="mb-3 text-[10px] text-zinc-600">File contents are never stored. Changes are recorded with their CodeDeck workflow context; they do not trigger a deployment automatically.</p>
+                      <p className="mb-3 text-[10px] text-zinc-600">This is file activity from registered project workspaces, not Kubernetes health. File contents are never stored, and changes do not trigger deployments.</p>
                       {monitoringData.file_activity.length ? <div className="max-h-[28rem] overflow-auto rounded border border-zinc-800">
                         {monitoringData.file_activity.map(event => <div key={event.id} className="grid gap-1 border-b border-zinc-900 px-3 py-2 sm:grid-cols-[7rem_1fr_auto] sm:items-center">
                           <span className="text-[9px] text-zinc-600">{formatWorkflowTime(event.occurred_at)}</span>
@@ -923,138 +864,6 @@ export default function App() {
                       </div>)}
                     </div> : <p className="text-xs text-zinc-600">No alerts in the selected time range.</p>}
                   </section>
-                </>
-              )}
-            </div>
-          )}
-
-          {page === 'release' && (
-            <div className="space-y-6 max-w-[90rem]">
-              <SectionTitle>Release Overview</SectionTitle>
-              {!selected ? (
-                <p className="text-sm text-zinc-500">Choose a project to view its release workflow.</p>
-              ) : !releaseWorkflow ? (
-                <p className="text-sm text-zinc-500">Workflow history is unavailable. Refresh the project to load persisted pipeline and deployment records.</p>
-              ) : (
-                <>
-                  {releaseWorkflow.release.status === 'staging_healthy' && deploymentTarget === systemStatus?.deployment_target && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
-                      <div><div className="text-sm font-medium text-sky-200">Staging verified</div><p className="mt-1 text-xs text-zinc-400">Request manager review for this release. Production will not start until a manager decision is recorded.</p></div>
-                      <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-medium text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Requesting…' : 'Request production approval'}</button>
-                    </div>
-                  )}
-                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                    {[
-                      ['Repository', releaseWorkflow.release.repository_name],
-                      ['Branch', releaseWorkflow.release.branch ?? 'Not recorded'],
-                      ['Commit', releaseWorkflow.release.commit_id ? releaseWorkflow.release.commit_id.slice(0, 12) : 'Not recorded'],
-                      ['Commit message', releaseWorkflow.release.commit_message ?? 'Not recorded'],
-                      ['Environment', releaseWorkflow.release.environment ?? 'Not deployed'],
-                      ['Version', releaseWorkflow.release.version ?? 'Not assigned'],
-                      ['Release status', releaseWorkflow.release.status],
-                      ['Approval', releaseWorkflow.release.approval_status],
-                      ['Workflow elapsed', formatDuration(releaseWorkflow.analytics.total_duration_seconds)],
-                    ].map(([label, value]) => (
-                      <div key={label} className="min-w-0 rounded border border-zinc-800 bg-zinc-900/60 p-3">
-                        <div className="text-[10px] uppercase tracking-widest text-zinc-600">{label}</div>
-                        <div className="mt-1 truncate text-xs text-zinc-200" title={value}>{value}</div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="rounded border border-zinc-800 bg-zinc-900/40 p-4">
-                    <div className="mb-1 text-[10px] uppercase tracking-widest text-zinc-500">Delivery workflow</div>
-                    <p className="mb-4 text-[11px] text-zinc-500">Development through production promotion. Pull request and external CI integrations are not connected; staging and production actions are manually triggered.</p>
-                    <div className="flex flex-col gap-3 overflow-x-auto pb-2 md:flex-row md:items-stretch">
-                      {releaseWorkflow.stages.map((stage, index) => (
-                        <div key={stage.id} className="flex min-w-0 items-stretch gap-3 md:w-auto md:flex-none">
-                          <article className={`w-full rounded border p-3 md:w-64 ${workflowStatusClass(stage.status)}`}>
-                            <div className="flex items-start justify-between gap-2">
-                              <h3 className="text-xs font-semibold leading-5">{index + 1}. {stage.name}</h3>
-                              <span className="shrink-0 rounded border border-current/30 px-1.5 py-0.5 text-[9px] uppercase">{stage.status}</span>
-                            </div>
-                            <div className="mt-2 text-[10px] text-zinc-400">Duration: {formatDuration(stage.duration_seconds)}</div>
-                            {stage.waiting_seconds != null && <div className="mt-1 text-[10px] text-zinc-400">Waiting: {formatDuration(stage.waiting_seconds)}</div>}
-                            {stage.execution_seconds != null && <div className="mt-1 text-[10px] text-zinc-400">Execution: {formatDuration(stage.execution_seconds)}</div>}
-                            <details className="mt-3 border-t border-current/20 pt-2">
-                              <summary className="cursor-pointer text-[10px] font-medium">Stage details</summary>
-                              <div className="mt-2 space-y-2 text-[10px] text-zinc-300">
-                                <div><span className="text-zinc-500">Responsible:</span> {stage.actor}</div>
-                                <div><span className="text-zinc-500">Depends on:</span> {stage.dependencies.length ? stage.dependencies.map(id => releaseWorkflow.stages.find(item => item.id === id)?.name ?? id).join(', ') : 'None'}</div>
-                                <div><span className="text-zinc-500">Started:</span> {formatWorkflowTime(stage.started_at)}</div>
-                                <div><span className="text-zinc-500">Completed:</span> {formatWorkflowTime(stage.completed_at)}</div>
-                                {stage.output && <p className="whitespace-pre-wrap break-words text-zinc-400">{stage.output}</p>}
-                                {stage.logs.length > 0 && <div className="max-h-36 space-y-1 overflow-auto rounded bg-zinc-950/70 p-2 font-mono text-[9px]">
-                                  {stage.logs.map((entry, logIndex) => <div key={logIndex} className="whitespace-pre-wrap break-words">{typeof entry === 'string' ? entry : `${entry.time ?? ''} ${entry.message ?? ''}`.trim()}</div>)}
-                                </div>}
-                              </div>
-                            </details>
-                          </article>
-                          {index < releaseWorkflow.stages.length - 1 && (
-                            <div className="flex w-full items-center justify-center text-zinc-600 md:w-7">
-                              <span className="md:hidden">↓</span><span className="hidden md:inline">→</span>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                    <p className="mt-2 text-[10px] text-zinc-600">{releaseWorkflow.analytics.duration_basis} Missing timestamps are shown as not recorded.</p>
-                  </div>
-
-                  <div className="grid gap-5 xl:grid-cols-2">
-                    <section className="rounded border border-zinc-800 bg-zinc-900/40 p-4">
-                      <SectionTitle>Repository Snapshot and File Changes</SectionTitle>
-                      <p className="mb-3 text-xs text-zinc-400">{releaseWorkflow.repository_snapshot.change_summary}</p>
-                      {releaseWorkflow.repository_snapshot.snapshot_available ? (
-                        <>
-                          <div className="mb-3 flex flex-wrap gap-2 text-[10px] text-zinc-500">
-                            <span>{releaseWorkflow.repository_snapshot.file_count ?? releaseWorkflow.repository_snapshot.files.length} tracked files discovered</span>
-                            <span>·</span><span>Added: {releaseWorkflow.repository_snapshot.added.length}</span>
-                            <span>·</span><span>Modified: {releaseWorkflow.repository_snapshot.modified.length}</span>
-                            <span>·</span><span>Deleted: {releaseWorkflow.repository_snapshot.deleted.length}</span>
-                          </div>
-                          <details>
-                            <summary className="cursor-pointer text-xs text-zinc-500">Show discovered files ({releaseWorkflow.repository_snapshot.files.length})</summary>
-                            <div className="mt-2 max-h-72 overflow-auto rounded border border-zinc-800 bg-zinc-950/70">
-                              {releaseWorkflow.repository_snapshot.files.map(path => <div key={path} className="border-b border-zinc-900 px-3 py-1.5 font-mono text-[10px] text-zinc-300">{path}</div>)}
-                              {releaseWorkflow.repository_snapshot.files.length === 0 && <div className="p-3 text-xs text-zinc-600">No tracked file inventory was captured.</div>}
-                            </div>
-                          </details>
-                          <p className="mt-3 text-[10px] text-zinc-600">No stage-to-file impact mapping is persisted. Change comparisons are not inferred from file paths.</p>
-                        </>
-                      ) : <p className="text-xs text-zinc-600">No Git snapshot metadata is stored for this analysis.</p>}
-                    </section>
-
-                    <section className="rounded border border-zinc-800 bg-zinc-900/40 p-4">
-                      <SectionTitle>Deployment History</SectionTitle>
-                      {releaseWorkflow.deployment_history.length ? <div className="space-y-3">
-                        {releaseWorkflow.deployment_history.map(deployment => {
-                          const info = (deployment.details ?? {}) as {
-                            target?: string; namespace?: string; image?: string; app_name?: string; application_port?: number;
-                            ingress_hostname?: string; failure_reason?: string; started_at?: string; completed_at?: string;
-                            logs?: Array<{ time?: string; message?: string }>; smoke?: { status?: string; url?: string | null; message?: string };
-                            result?: { deployment_status?: { ready_replicas?: number; replicas?: number } };
-                          }
-                          return <article key={deployment.id} className="rounded border border-zinc-800 p-3">
-                            <div className="flex flex-wrap justify-between gap-2 text-xs">
-                              <span className="font-semibold text-zinc-200">#{deployment.id} · {deployment.environment} · {deployment.status}</span>
-                              <span className="text-zinc-500">{formatWorkflowTime(deployment.created_at)}</span>
-                            </div>
-                            <div className="mt-2 grid gap-1 text-[10px] text-zinc-400 sm:grid-cols-2">
-                              <span>Target: {info.target ?? deployment.deployment_type}</span><span>Namespace: {info.namespace ?? 'Not recorded'}</span>
-                              <span>Image: {info.image ?? 'Not recorded'}</span><span>Application: {info.app_name ?? 'Not recorded'}</span>
-                              <span>Port: {info.application_port ?? 'Not recorded'}</span>
-                              <span>Ready replicas: {info.result?.deployment_status?.ready_replicas ?? 'Not recorded'}/{info.result?.deployment_status?.replicas ?? 'Not recorded'}</span>
-                              <span>Smoke test: {info.smoke?.status ?? 'Not recorded'}</span><span>URL: {info.smoke?.url ?? 'Not recorded'}</span>
-                              <span>Started: {formatWorkflowTime(info.started_at)}</span><span>Completed: {formatWorkflowTime(info.completed_at)}</span>
-                            </div>
-                            {info.failure_reason && <p className="mt-2 text-[10px] text-red-400">{info.failure_reason}</p>}
-                            {info.logs?.length ? <details className="mt-2"><summary className="cursor-pointer text-[10px] text-zinc-500">Deployment logs ({info.logs.length})</summary><TerminalBlock text={info.logs.map(line => `${line.time ?? ''} ${line.message ?? ''}`.trim()).join('\n')} maxH="10rem" /></details> : null}
-                          </article>
-                        })}
-                      </div> : <p className="text-xs text-zinc-600">No deployment records are available.</p>}
-                    </section>
-                  </div>
                 </>
               )}
             </div>
@@ -1210,247 +1019,6 @@ export default function App() {
           )}
 
           {/* ── REPOSITORY INTELLIGENCE ── */}
-          {page === 'intelligence' && (
-            <div className="space-y-6 max-w-3xl">
-              <SectionTitle>Repository Intelligence</SectionTitle>
-              {!selected || !analysis ? (
-                <p className="text-sm text-zinc-500">Analyze a repository to see intelligence data.</p>
-              ) : (
-                <>
-                  {/* Recommendation */}
-                  {recommendation && (
-                    <div className="rounded border border-zinc-700 bg-zinc-900/60 p-4 space-y-3">
-                      <div className="text-[10px] uppercase tracking-widest text-zinc-600">Deployment Recommendation</div>
-                      <FormattedText text={recommendation.summary} />
-                      {(recommendation.potential_issues ?? []).length > 0 && (
-                        <div>
-                          <div className="text-[10px] uppercase tracking-widest text-orange-500 mb-1">Potential Issues</div>
-                          <ul className="space-y-0.5">
-                            {recommendation.potential_issues!.map(i => (
-                              <li key={i} className="text-xs text-orange-300">⚠ {i}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                      {(recommendation.recommendation ?? []).length > 0 && (
-                        <ul className="space-y-0.5">
-                          {recommendation.recommendation!.map(i => (
-                            <li key={i} className="text-xs text-zinc-400">→ {i}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-
-                  {/* RAG index info */}
-                  {(extra.repository_index as { file_count?: number; chunk_count?: number } | undefined) && (
-                    <div className="grid grid-cols-2 gap-3">
-                      <Pill label="Indexed Files" value={(extra.repository_index as { file_count?: number }).file_count} />
-                      <Pill label="Index Chunks" value={(extra.repository_index as { chunk_count?: number }).chunk_count} />
-                    </div>
-                  )}
-
-                  {/* Evaluation */}
-                  <div className="flex items-center justify-between">
-                    <div className="text-[10px] uppercase tracking-widest text-zinc-600">Retrieval Evaluation</div>
-                    <button
-                      onClick={onRefreshEval}
-                      disabled={loadingEval}
-                      className="rounded border border-zinc-700 px-3 py-1 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-                    >
-                      {loadingEval ? 'Refreshing…' : 'Refresh'}
-                    </button>
-                  </div>
-                  {evaluation && (
-                    <div className="space-y-2">
-                      <div className="flex gap-4 text-xs">
-                        <span className="text-zinc-400">{evaluation.correct}/{evaluation.questions} correct</span>
-                        <span className="text-emerald-400 font-bold">{evaluation.retrieval_accuracy}% accuracy</span>
-                      </div>
-                      {evaluation.results.map(item => (
-                        <div key={item.question} className="rounded border border-zinc-800 px-3 py-2 text-xs">
-                          <div className="flex justify-between">
-                            <span className="text-zinc-300">{item.question}</span>
-                            <span className={item.status === 'correct' ? 'text-emerald-400' : 'text-orange-400'}>{item.status}</span>
-                          </div>
-                          <div className="mt-0.5 text-zinc-500 truncate">{item.answer}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Security */}
-                  {securityResult && (
-                    <>
-                      <div className="text-[10px] uppercase tracking-widest text-zinc-600 mt-2">Security Scan</div>
-                      <div className="text-xs text-zinc-400">{securityResult.summary}</div>
-                      {(securityResult.findings ?? []).length > 0 && (
-                        <div className="space-y-1">
-                          {securityResult.findings!.map((f, i) => (
-                            <div key={i} className="flex gap-2 rounded border border-zinc-800 px-3 py-1.5 text-xs">
-                              <span className={f.severity === 'HIGH' ? 'text-red-400' : 'text-orange-400'}>{f.severity}</span>
-                              <span className="text-zinc-500">{f.file}</span>
-                              <span className="text-zinc-300">{f.message}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {/* ── TESTING ── */}
-          {page === 'testing' && (
-            <div className="space-y-6 max-w-3xl">
-              <SectionTitle>Testing</SectionTitle>
-              {!selected ? (
-                <p className="text-sm text-zinc-500">Load a repository first.</p>
-              ) : (
-                <>
-                  {/* Existing test result */}
-                  {testResult && (
-                    <div className="rounded border border-zinc-700 bg-zinc-900/60 p-4">
-                      <div className="text-[10px] uppercase tracking-widest text-zinc-600 mb-2">Existing Tests (run during analysis)</div>
-                      <div className="flex items-center gap-3">
-                        <span className={testResult.status === 'passed' ? 'text-emerald-400' : testResult.status === 'skipped' ? 'text-zinc-500' : 'text-red-400'}>
-                          {testResult.status === 'passed' ? '✓ PASSED' : testResult.status === 'skipped' ? '○ SKIPPED' : '✗ FAILED'}
-                        </span>
-                        <span className="text-xs text-zinc-400">{String(testResult.message ?? '')}</span>
-                      </div>
-                      {Boolean(testResult.command) && <div className="mt-2 font-mono text-xs text-zinc-500">{String(testResult.command)}</div>}
-                    </div>
-                  )}
-
-                  {/* AI tests */}
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-sm font-medium text-zinc-200">AI-Generated Tests</div>
-                      <div className="text-xs text-zinc-500 mt-0.5">
-                        Generates route-level tests for FastAPI / Flask repositories and runs them via pytest.
-                      </div>
-                    </div>
-                    <button
-                      onClick={onRunAiTests}
-                      disabled={runningAiTests}
-                      className="rounded bg-sky-700 px-4 py-2 text-xs font-medium text-white hover:bg-sky-600 disabled:opacity-50"
-                    >
-                      {runningAiTests ? 'Running…' : 'Run AI Tests'}
-                    </button>
-                  </div>
-
-                  {aiTests && (
-                    <div className="space-y-3">
-                      <div className={`flex items-center gap-3 rounded border px-4 py-3 text-xs ${
-                        aiTests.status === 'passed' ? 'border-emerald-700/50 bg-emerald-950/20' :
-                        aiTests.status === 'skipped' ? 'border-zinc-700 bg-zinc-900/60' :
-                        'border-red-700/50 bg-red-950/20'
-                      }`}>
-                        <span className={
-                          aiTests.status === 'passed' ? 'text-emerald-400 font-bold' :
-                          aiTests.status === 'skipped' ? 'text-zinc-500' : 'text-red-400 font-bold'
-                        }>
-                          {aiTests.status === 'passed' ? '✓ PASSED' : aiTests.status === 'skipped' ? '○ SKIPPED' : '✗ FAILED'}
-                        </span>
-                        <span className="text-zinc-300 font-medium">{aiTests.message}</span>
-                        {aiTests.command && <span className="ml-auto text-zinc-500 font-mono text-[11px]">{aiTests.command}</span>}
-                      </div>
-
-                      <details className="rounded border border-zinc-800 px-3 py-2">
-                        <summary className="cursor-pointer text-xs text-zinc-400">Technical test details</summary>
-                        <div className="mt-3 space-y-4">
-
-                      {/* Test Inferences */}
-                      {aiTests.test_inferences && aiTests.test_inferences.length > 0 && (
-                        <div className="rounded border border-zinc-700 bg-zinc-900/60 p-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <div className="text-[10px] uppercase tracking-widest text-sky-400 font-semibold">
-                              What These Tests Infer About The Codebase
-                            </div>
-                            <span className="text-[10px] text-zinc-500 font-mono">
-                              {aiTests.test_inferences.length} specs inferred
-                            </span>
-                          </div>
-                          <div className="space-y-2">
-                            {aiTests.test_inferences.map(inf => (
-                              <div key={inf.name + inf.target} className="rounded border border-zinc-800 bg-zinc-950/60 p-2.5 text-xs">
-                                <div className="flex items-center gap-2 mb-1">
-                                  <span className="rounded bg-sky-950 border border-sky-800/60 px-1.5 py-0.5 text-[10px] font-mono text-sky-300">
-                                    {inf.target}
-                                  </span>
-                                  <span className="font-medium text-zinc-200">{inf.name}</span>
-                                </div>
-                                <p className="text-zinc-400 text-[11px] leading-relaxed">{inf.inference}</p>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* AI Failure Analysis & Suggested Remediation */}
-                      {aiTests.failure_analysis && (
-                        <div className="rounded border border-red-700/40 bg-red-950/20 p-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <div className="text-[10px] uppercase tracking-widest text-red-400 font-semibold">
-                              Failure Diagnostics &amp; Suggested Remediation
-                            </div>
-                            {Boolean(aiTests.failure_analysis.category) && (
-                              <span className="rounded bg-red-900/60 border border-red-700/60 px-2 py-0.5 text-[10px] font-mono text-red-200">
-                                {String(aiTests.failure_analysis.category)}
-                              </span>
-                            )}
-                          </div>
-                          <div className="space-y-2 text-xs">
-                            <div>
-                              <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-1">Likely Root Cause</div>
-                              <div className="bg-red-950/40 p-2.5 rounded border border-red-900/30">
-                                <FormattedText text={String(aiTests.failure_analysis.likely_cause ?? 'No analysis provided')} />
-                              </div>
-                            </div>
-                            {Boolean(aiTests.failure_analysis.suggested_fix) && (
-                              <div>
-                                <div className="text-[10px] uppercase tracking-widest text-emerald-500 mb-1">Suggested Fix</div>
-                                <div className="text-emerald-300 bg-emerald-950/30 p-2.5 rounded border border-emerald-900/40 leading-relaxed font-sans text-xs flex gap-2 items-start">
-                                  <span className="text-emerald-400 font-bold shrink-0">→</span>
-                                  <span>{String(aiTests.failure_analysis.suggested_fix)}</span>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {aiTests.generated_tests.map(tc => (
-                        <div key={tc.path} className="space-y-2">
-                          <div className="text-xs font-medium text-zinc-300">{tc.name}</div>
-                          <div className="text-xs text-zinc-500">{tc.rationale}</div>
-                          <TerminalBlock text={tc.code} maxH="12rem" />
-                        </div>
-                      ))}
-
-                      {(aiTests.stdout || aiTests.stderr) && (
-                        <div className="grid gap-3 sm:grid-cols-2">
-                          <div>
-                            <div className="text-[10px] uppercase tracking-widest text-zinc-600 mb-1">stdout</div>
-                            <TerminalBlock text={aiTests.stdout || 'No output'} maxH="10rem" />
-                          </div>
-                          <div>
-                            <div className="text-[10px] uppercase tracking-widest text-zinc-600 mb-1">stderr</div>
-                            <TerminalBlock text={aiTests.stderr || 'No output'} maxH="10rem" />
-                          </div>
-                        </div>
-                      )}
-                        </div>
-                      </details>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
           {/* ── DOCKER ── */}
           {page === 'docker' && (
             <div className="space-y-6 max-w-3xl">
@@ -1509,7 +1077,7 @@ export default function App() {
           {/* ── KUBERNETES ── */}
           {page === 'kubernetes' && (
             <div className="space-y-6 max-w-3xl">
-              <SectionTitle>Remote Deployment / K3s</SectionTitle>
+              <SectionTitle>Deploy application</SectionTitle>
               {!selected ? (
                 <p className="text-sm text-zinc-500">Load a repository first.</p>
               ) : (
@@ -1556,6 +1124,13 @@ export default function App() {
                       </div>
                     )
                   })}
+
+                  {selected.status === 'staging_healthy' && deploymentTarget === systemStatus?.deployment_target && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
+                      <div><div className="text-sm font-semibold text-sky-200">Staging is ready for review</div><p className="mt-1 text-xs text-zinc-400">Send this release to the manager approval inbox. Production will remain gated until a manager decides.</p></div>
+                      <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Sending request…' : 'Request manager approval'}</button>
+                    </div>
+                  )}
 
                   {Boolean(analysis?.is_multiservice || analysis?.analysis_result?.is_multiservice) && (
                     <div className="rounded border border-sky-800/40 bg-sky-950/20 p-3 text-xs flex items-start gap-2.5">
@@ -1892,97 +1467,6 @@ export default function App() {
             </div>
           )}
 
-          {/* ── SETTINGS ── */}
-          {page === 'settings' && (
-            <div className="space-y-6 max-w-xl">
-              <SectionTitle>System Status</SectionTitle>
-              {!systemStatus ? (
-                <p className="text-sm text-zinc-500">Loading system status…</p>
-              ) : (
-                <div className="space-y-2">
-                  {([
-                    ['Backend API', systemStatus.backend],
-                    ['Database', systemStatus.database],
-                    ['Docker', systemStatus.docker],
-                    ['kind', systemStatus.kind],
-                    ['kubectl', systemStatus.kubectl],
-                  ] as [string, { ok: boolean; message: string }][]).map(([name, stat]) => (
-                    <div key={name} className="flex items-center justify-between rounded border border-zinc-800 px-4 py-3 text-xs">
-                      <span className="text-zinc-400">{name}</span>
-                      <div className="flex items-center gap-2">
-                        <span className="text-zinc-500 truncate max-w-xs text-right">{stat.message}</span>
-                        <span className={stat.ok ? 'text-emerald-400 font-bold' : 'text-red-400 font-bold'}>
-                          {stat.ok ? '✓' : '✗'}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-
-                  {systemStatus.kind.clusters.length > 0 && (
-                    <div className="rounded border border-zinc-800 px-4 py-3 text-xs">
-                      <span className="text-zinc-600">kind clusters: </span>
-                      <span className="text-zinc-300">{systemStatus.kind.clusters.join(', ')}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <button
-                onClick={() => getSystemStatus().then(setSystemStatus).catch(() => undefined)}
-                className="rounded border border-zinc-700 px-4 py-2 text-xs text-zinc-400 hover:bg-zinc-800"
-              >
-                Refresh Status
-              </button>
-
-              <SectionTitle>AI &amp; RAG Engine</SectionTitle>
-              <div className="space-y-3 rounded border border-zinc-800 bg-zinc-900/60 p-4 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Active LLM Provider</span>
-                  <span className="font-mono text-zinc-200 font-semibold">
-                    {systemStatus?.ai_provider?.provider ?? 'Grounded Heuristic'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Active Model</span>
-                  <span className="font-mono text-zinc-400">
-                    {systemStatus?.ai_provider?.model ?? 'rule-based-engine'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Answer Mode</span>
-                  <span className={systemStatus?.ai_provider?.status === 'configured' ? 'font-mono text-emerald-400' : 'font-mono text-amber-400'}>
-                    {systemStatus?.ai_provider?.status === 'configured' ? 'LLM + grounded RAG' : 'Grounded heuristic fallback'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">RAG Vector Index</span>
-                  <span className="font-mono text-zinc-400">Local semantic vectors + BM25 · RRF fusion</span>
-                </div>
-                {(['langfuse', 'prometheus'] as const).map(name => {
-                  const status = systemStatus?.integrations?.[name]
-                  return <div key={name} className="flex items-center justify-between gap-3">
-                    <span className="text-zinc-400">{name === 'langfuse' ? 'Langfuse tracing' : 'Prometheus metrics'}</span>
-                    <span className={`font-mono ${status?.status === 'available' ? 'text-emerald-400' : status?.status === 'disabled' ? 'text-zinc-500' : 'text-amber-400'}`}>
-                      {status?.status ?? 'unavailable'}
-                    </span>
-                  </div>
-                })}
-                <div className="pt-2 border-t border-zinc-800/80 text-zinc-500 leading-relaxed text-[11px]">
-                  {systemStatus?.ai_provider?.message ?? 'DeployMind prioritizes OpenAI, then Groq or xAI depending on the configured key. Every answer remains grounded in retrieved repository files; heuristics are used only when no provider is configured or all providers are unavailable.'}
-                </div>
-              </div>
-
-              <SectionTitle>About CodeDeck</SectionTitle>
-              <div className="space-y-2 rounded border border-zinc-800 bg-zinc-900/60 p-4 text-xs text-zinc-400">
-                <div><span className="text-zinc-300">Version:</span> 1.0.0</div>
-                <div><span className="text-zinc-300">Stack:</span> FastAPI · PostgreSQL · React · Vite · kind</div>
-                <div><span className="text-zinc-300">AI:</span> OpenAI GPT · Local embeddings · RAG pipeline</div>
-                <div className="pt-2 border-t border-zinc-800 text-zinc-600">
-                  Workflow: GitHub → Analysis → RAG → Q&amp;A → AI Testing → Docker → Kubernetes → Smoke Test
-                </div>
-              </div>
-            </div>
-          )}
         </main>
       </div>
     </div>

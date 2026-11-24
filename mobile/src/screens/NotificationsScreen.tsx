@@ -14,7 +14,7 @@ export default function NotificationsScreen() {
   const state = activityViewState({ loading, error, entries });
   return <ScrollView contentContainerStyle={styles.content}>
     <PageTitle title="Activity" subtitle="Recent alerts, deployments and repository events reported by CodeDeck." />
-    <Panel style={styles.note}><Text style={styles.noteTitle}>In-app activity feed</Text><Text style={styles.body}>These events are loaded from the monitoring API. Push notifications are not configured for this application.</Text></Panel>
+    <Panel style={styles.note}><Text style={styles.noteTitle}>In-app activity feed</Text><Text style={styles.body}>Approval requests are checked while the app is open and show an in-app alert. Background push requires an Expo project plus iOS and Android push credentials; those are not configured yet.</Text></Panel>
     {state === "loading" ? <LoadingState label="Loading recent activity…" /> : state === "error" ? <MessageState title="Activity unavailable" detail={error || "The monitoring service could not be reached."} action={<Text onPress={refresh} style={styles.link}>Refresh</Text>} /> : null}
     {!approvals.loading && approvals.error ? <Panel style={styles.authError}><Text style={styles.authErrorTitle}>Release activity unavailable</Text><Text style={styles.body}>{approvals.error}</Text></Panel> : null}
     {state === "empty" ? <MessageState title="No recent activity" detail="No monitoring alerts, deployment events or file activity are recorded." /> : null}

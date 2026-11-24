@@ -133,7 +133,7 @@ def worker_status() -> dict:
     db = SessionLocal()
     try:
         queue_length = db.query(Deployment).filter(
-            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup"]),
+            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"]),
             Deployment.status == "QUEUED",
         ).count()
         row = db.get(WorkerHeartbeat, settings.worker_id)

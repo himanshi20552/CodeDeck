@@ -1,27 +1,27 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "IBM Plex Sans", Inter, ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", Inter, ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
 }
 
 :root {
   font-family: var(--font-sans);
-  color: #172b4d;
-  background: #f4f6f8;
+  color: #17131f;
+  background: #ffffff;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  --app-canvas: #f4f6f8;
+  --app-canvas: #ffffff;
   --app-surface: #ffffff;
-  --app-subtle: #f8fafc;
-  --app-ink: #172b4d;
-  --app-secondary: #64748b;
-  --app-muted: #94a3b8;
-  --app-border: #e2e8f0;
-  --app-blue: #2457a7;
-  --app-blue-soft: #eaf1fb;
-  --app-teal: #117a72;
+  --app-subtle: #f8f6fc;
+  --app-ink: #17131f;
+  --app-secondary: #4f485b;
+  --app-muted: #716a7e;
+  --app-border: #e8e1f1;
+  --app-blue: #7657ad;
+  --app-blue-soft: #f0eafb;
+  --app-teal: #7958b2;
 }
 
 html,
@@ -41,12 +41,12 @@ body,
 
 button, input, select, textarea { font: inherit; }
 button { -webkit-tap-highlight-color: transparent; }
-:focus-visible { outline: 2px solid #6d9cdb; outline-offset: 2px; }
+:focus-visible { outline: 2px solid #a38bcf; outline-offset: 2px; }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #cbd5e1; border: 2px solid transparent; border-radius: 99px; background-clip: padding-box; }
-::-webkit-scrollbar-thumb:hover { background: #94a3b8; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb { background: #d6cce5; border: 2px solid transparent; border-radius: 99px; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: #b9a8d2; border: 2px solid transparent; background-clip: padding-box; }
 
 /* Keep the existing utility-based UI while moving its neutral palette to the
    same light canvas and blue accents used by the manager app. */
@@ -63,8 +63,8 @@ button { -webkit-tap-highlight-color: transparent; }
 .codedeck-workspace [class~="bg-zinc-800"],
 .codedeck-workspace [class~="bg-zinc-800/80"],
 .codedeck-workspace [class~="bg-zinc-800/60"],
-.codedeck-workspace [class~="bg-zinc-800/50"] { background-color: #f1f5f9 !important; }
-.codedeck-workspace [class~="bg-zinc-700"] { background-color: #e2e8f0 !important; }
+.codedeck-workspace [class~="bg-zinc-800/50"] { background-color: #f1edf8 !important; }
+.codedeck-workspace [class~="bg-zinc-700"] { background-color: #e8e1f1 !important; }
 
 .codedeck-workspace [class~="text-white"],
 .codedeck-workspace [class~="text-zinc-100"],
@@ -78,9 +78,9 @@ button { -webkit-tap-highlight-color: transparent; }
 .codedeck-workspace [class~="border-zinc-800"],
 .codedeck-workspace [class~="border-zinc-700"],
 .codedeck-workspace [class~="border-zinc-600"] { border-color: var(--app-border) !important; }
-.codedeck-workspace [class~="placeholder-zinc-600"]::placeholder { color: #94a3b8 !important; }
+.codedeck-workspace [class~="placeholder-zinc-600"]::placeholder { color: #a49bb5 !important; }
 .codedeck-workspace [class~="hover:bg-zinc-800"]:hover,
-.codedeck-workspace [class~="hover:bg-zinc-800/50"]:hover { background-color: #f1f5f9 !important; }
+.codedeck-workspace [class~="hover:bg-zinc-800/50"]:hover { background-color: #f1edf8 !important; }
 .codedeck-workspace [class~="hover:text-zinc-200"]:hover,
 .codedeck-workspace [class~="hover:text-zinc-300"]:hover { color: var(--app-ink) !important; }
 
@@ -95,18 +95,35 @@ button { -webkit-tap-highlight-color: transparent; }
 .codedeck-workspace [class~="text-amber-300"], .codedeck-workspace [class~="text-yellow-400"], .codedeck-workspace [class~="text-orange-300"] { color: #9a6700 !important; }
 .codedeck-workspace [class~="text-red-300"], .codedeck-workspace [class~="text-red-400"] { color: #bd3434 !important; }
 .codedeck-workspace [class~="border-emerald-700/50"], .codedeck-workspace [class~="border-emerald-800"], .codedeck-workspace [class~="border-emerald-900"] { border-color: #b6e1c7 !important; }
-.codedeck-workspace [class~="border-sky-700/50"], .codedeck-workspace [class~="border-sky-800"], .codedeck-workspace [class~="border-sky-800/40"] { border-color: #bed2ef !important; }
+.codedeck-workspace [class~="border-sky-700/50"], .codedeck-workspace [class~="border-sky-800"], .codedeck-workspace [class~="border-sky-800/40"] { border-color: #d7c8eb !important; }
 .codedeck-workspace [class~="border-amber-800"], .codedeck-workspace [class~="border-amber-900/50"] { border-color: #f0d7a5 !important; }
 .codedeck-workspace [class~="border-red-700/50"], .codedeck-workspace [class~="border-red-800"], .codedeck-workspace [class~="border-red-900"] { border-color: #f0c4c1 !important; }
 .codedeck-workspace [class~="bg-sky-700"] { background-color: var(--app-blue) !important; }
-.codedeck-workspace [class~="hover:bg-sky-600"]:hover { background-color: #1d488a !important; }
+.codedeck-workspace [class~="hover:bg-sky-600"]:hover { background-color: #60448f !important; }
 
-.codedeck-workspace [class*="rounded"]:not([class~="rounded-full"]) { border-radius: 6px; }
-.codedeck-workspace button { min-height: 34px; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; }
+.codedeck-workspace [class*="rounded"]:not([class~="rounded-full"]) { border-radius: 9px; }
+.codedeck-workspace button { min-height: 36px; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease; }
 .codedeck-workspace button:disabled { cursor: not-allowed; }
 .codedeck-workspace input, .codedeck-workspace select, .codedeck-workspace textarea { color: var(--app-ink); }
 .codedeck-workspace details > summary { list-style-position: inside; }
 .codedeck-workspace details > summary:hover { color: var(--app-blue); }
+.codedeck-workspace > aside { background: #f5f1fb !important; border-color: #e4d9f2 !important; }
+.codedeck-workspace > aside > div:first-child { background: #eee7f7; border-color: #e4d9f2 !important; }
+.codedeck-workspace > aside > div:first-child > div:last-child { color: #5b437e !important; letter-spacing: -0.025em; }
+.codedeck-workspace > aside nav button[aria-current="page"] { background: #e6dcf3 !important; color: #49316f !important; box-shadow: inset 3px 0 #8060b4; font-weight: 700; }
+.codedeck-workspace > aside nav button:hover:not([aria-current="page"]) { background: #eae3f3 !important; color: #312341 !important; }
+.codedeck-workspace header { background: rgb(255 255 255 / 92%) !important; border-color: var(--app-border) !important; box-shadow: 0 2px 12px rgb(48 40 70 / 4%); }
+.codedeck-workspace header > div:first-child span { color: #17131f !important; font-size: 15px; font-weight: 800; letter-spacing: -0.025em; text-transform: none; }
+.codedeck-workspace > aside > div:first-child > div:last-child { font-size: 21px; font-weight: 800; }
+.codedeck-workspace > aside nav button { min-height: 42px; margin: 2px 8px; width: calc(100% - 16px); border-radius: 8px; font-size: 13px; }
+.codedeck-workspace > aside nav button > span { width: 20px; text-align: center; opacity: 0.85; }
+.codedeck-workspace main { background: var(--app-canvas); }
+.codedeck-workspace main h2 { font-size: 16px; font-weight: 800; letter-spacing: -0.025em; color: #17131f !important; }
+.codedeck-workspace main > div > section,
+.codedeck-workspace main > div > [class*="rounded border"],
+.codedeck-workspace main article { box-shadow: 0 2px 9px rgb(48 40 70 / 3%); }
+.codedeck-workspace button[class~="bg-sky-700"] { box-shadow: 0 2px 5px rgb(93 67 139 / 18%); }
+.codedeck-workspace button[class~="bg-sky-700"]:hover { box-shadow: 0 4px 10px rgb(93 67 139 / 24%); }
 
 @media (max-width: 760px) {
   .codedeck-workspace > aside { width: 3.75rem; }

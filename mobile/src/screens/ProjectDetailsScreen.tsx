@@ -12,9 +12,6 @@ export default function ProjectDetailsScreen({ project }: { project: Project }) 
   if (workflow.loading) return <ScrollView contentContainerStyle={styles.content}><LoadingState /></ScrollView>;
   if (workflow.error || !workflow.data) return <ScrollView contentContainerStyle={styles.content}><MessageState title="Project workflow unavailable" detail={workflow.error || "No workflow record was returned."} /></ScrollView>;
   const data = workflow.data;
-  const result = analysis.data?.analysis_result || {};
-  const test = result.test_result || {};
-  const security = result.security_result || {};
   const snapshot = data.repository_snapshot || {};
   const current = data.stages.find((stage) => ["Running", "Queued", "Blocked", "Failed"].includes(stage.status));
   return <ScrollView contentContainerStyle={styles.content}>
@@ -26,8 +23,8 @@ export default function ProjectDetailsScreen({ project }: { project: Project }) 
       <Text style={styles.body}>Current stage duration: {current?.started_at ? formatDuration(Math.max(0, (Date.now() - new Date(current.started_at).getTime()) / 1000)) : "Not recorded"}</Text>
       <Text style={styles.body}>Workflow duration: {formatDuration(data.analytics.total_duration_seconds)}</Text>
     </Panel>
-    <Section title="Delivery workflow">
-      {data.stages.map((stage, index) => <Stage key={stage.id} stage={stage} last={index === data.stages.length - 1} />)}
+    <Section title="Release progress">
+      {data.stages.filter((stage) => ["development", "source_analysis", "architecture", "build", "staging", "verification", "approval", "production"].includes(stage.id)).map((stage, index, visible) => <Stage key={stage.id} stage={stage} last={index === visible.length - 1} />)}
     </Section>
     <Section title="Repository and release">
       <Panel style={styles.panelContent}>
@@ -46,13 +43,6 @@ export default function ProjectDetailsScreen({ project }: { project: Project }) 
         <ChangeList title="Deleted" values={snapshot.deleted || []} tone="red" />
       </View>
     </Section>
-    <Section title="Validation results">
-      {!analysis.data && analysis.loading ? <LoadingState label="Loading analysis results…" /> : analysis.error ? <MessageState title="Analysis results unavailable" detail={analysis.error} /> : <View style={styles.results}>
-        <ResultPanel title="Automated tests" status={test.status || "Not recorded"} detail={test.summary || test.message || test.command || "No persisted test summary."} />
-        <ResultPanel title="Security checks" status={security.status || (analysis.data?.security_score != null ? "Scored" : "Not recorded")} detail={security.summary || (analysis.data?.security_score != null ? `Security score: ${analysis.data.security_score}` : "No persisted security result.")} />
-        <Panel><Label>Dependencies</Label><Text style={styles.body}>{JSON.stringify(result.staging_dependencies || result.dependencies || [], null, 2)}</Text></Panel>
-      </View>}
-    </Section>
     <Section title="Deployment history">
       {data.deployment_history.length === 0 ? <Text style={styles.body}>No deployment history is recorded.</Text> : data.deployment_history.map((deployment) => <Panel key={deployment.id} style={styles.deployment}>
         <View style={styles.row}><Text style={styles.heading}>{deployment.environment} · {deployment.version}</Text><StatusPill status={deployment.status} /></View>
@@ -69,7 +59,6 @@ function ChangeList({ title, values, tone }: { title: string; values: string[]; 
   const color = tone === "teal" ? colors.teal : tone === "red" ? colors.red : colors.blue;
   return <Panel style={styles.changeCard}><Text style={[styles.changeTitle, { color }]}>{title} · {values.length}</Text>{values.length ? values.slice(0, 8).map((file) => <Text selectable numberOfLines={2} key={file} style={styles.file}>{file}</Text>) : <Text style={styles.body}>No files recorded</Text>}</Panel>;
 }
-function ResultPanel({ title, status, detail }: { title: string; status: string; detail: string }) { return <Panel style={styles.resultPanel}><View style={styles.row}><Text style={styles.heading}>{title}</Text><StatusPill status={status} /></View><Text style={styles.body}>{detail}</Text></Panel>; }
 function Stage({ stage, last }: { stage: WorkflowStage; last: boolean }) {
   return <View style={styles.stageRow}><View style={styles.timeline}><View style={[styles.dot, stage.status === "Completed" && { backgroundColor: colors.teal }, stage.status === "Failed" && { backgroundColor: colors.red }, stage.status === "Running" && { backgroundColor: colors.blue }]} />{!last ? <View style={styles.line} /> : null}</View><View style={[styles.stageBody, last && { paddingBottom: 0 }]}>
     <View style={styles.row}><Text style={styles.heading}>{stage.name}</Text><StatusPill status={stage.status} /></View>
@@ -85,6 +74,6 @@ function Stage({ stage, last }: { stage: WorkflowStage; last: boolean }) {
 const styles = StyleSheet.create({
   content: { padding: 18, paddingBottom: 38, gap: 14 }, overview: { gap: 9 }, row: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }, heading: { flex: 1, color: colors.ink, fontWeight: "700", fontSize: 14 }, body: { color: colors.secondary, fontSize: 13, lineHeight: 19 }, muted: { color: colors.muted, fontSize: 12 },
   section: { gap: 10, marginTop: 5 }, sectionTitle: { fontSize: 17, fontWeight: "700", color: colors.ink }, panelContent: { gap: 12 }, fact: { gap: 3 }, factLabel: { color: colors.secondary, fontSize: 11, fontWeight: "700", textTransform: "uppercase" }, factValue: { color: colors.ink, fontSize: 13, lineHeight: 19 }, changeGrid: { gap: 8 }, changeCard: { gap: 8 }, changeTitle: { fontSize: 13, fontWeight: "700" }, file: { color: colors.ink, fontSize: 12, fontFamily: "monospace" },
-  results: { gap: 8 }, resultPanel: { gap: 9 }, deployment: { gap: 8 },
+  deployment: { gap: 8 },
   stageRow: { flexDirection: "row", minHeight: 100 }, timeline: { width: 22, alignItems: "center" }, dot: { width: 11, height: 11, borderRadius: 6, backgroundColor: colors.muted, marginTop: 5, zIndex: 1 }, line: { width: 1, flex: 1, backgroundColor: colors.border, marginTop: -1 }, stageBody: { flex: 1, paddingBottom: 17, gap: 5 }, stageOutput: { color: colors.ink, fontSize: 12, lineHeight: 18, backgroundColor: colors.surfaceMuted, padding: 8, borderRadius: 7 }, log: { color: colors.secondary, fontSize: 11, lineHeight: 16 },
 });

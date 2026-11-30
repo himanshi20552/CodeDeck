@@ -358,6 +358,27 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [])
 
+  // Keep overview cards and the selected-project sidebar on the same persisted
+  // project state when a manager acts in the separate mobile application.
+  useEffect(() => {
+    let closed = false
+    const refreshProjects = async () => {
+      try {
+        const fresh = await listProjects()
+        if (closed) return
+        setProjects(fresh)
+        setSelected(current => {
+          const replacement = current ? fresh.find(project => project.id === current.id) : undefined
+          return replacement ? { ...current!, status: replacement.status } : current
+        })
+      } catch {
+        // A read refresh must not replace a page-specific error with a global one.
+      }
+    }
+    const timer = window.setInterval(() => void refreshProjects(), 15000)
+    return () => { closed = true; window.clearInterval(timer) }
+  }, [])
+
   useEffect(() => {
     if (!selected || page !== 'kubernetes') return
     const projectId = selected.id
@@ -714,6 +735,11 @@ export default function App() {
   const remoteStagingActive = ['QUEUED', 'RUNNING', 'BUILDING', 'DEPLOYING', 'VERIFYING'].includes((latestStagingDeployment?.status ?? '').toUpperCase())
   const staleCancellation = selected?.status === 'staging_cancel_requested' && !remoteStagingActive
   const stagingIsActive = !staleCancellation && (selected?.status === 'deploying' || selected?.status === 'staging_cancel_requested' || stagingStep?.status === 'running')
+  const selectedDisplayStatus = latestApproval?.status === 'Production Healthy' ? 'in production'
+    : latestApproval?.status === 'Production Deploying' ? 'production deploying'
+      : latestApproval?.status === 'Approved' ? 'release approved by manager'
+        : latestApproval?.status === 'Awaiting Approval' ? 'awaiting manager approval'
+          : selected?.status?.replaceAll('_', ' ') ?? '—'
 
   // ── sidebar ─────────────────────────────────────────────────────────────
   const NAV = NAV_GROUPS.flatMap(group => group.items)
@@ -742,12 +768,12 @@ export default function App() {
             <div className="text-xs text-zinc-600">None loaded</div>
           )}
           <div className={`mt-1 text-[10px] font-mono ${
-            selected?.status === 'ready' || selected?.status === 'staging_healthy' || selected?.status === 'release_approved'
+            selectedDisplayStatus === 'in production' || selectedDisplayStatus === 'release approved by manager' || selected?.status === 'ready' || selected?.status === 'staging_healthy'
               ? 'text-emerald-500' : selected?.status === 'failed' ? 'text-red-500'
               : selected?.status === 'analyzing' || selected?.status === 'deploying' ? 'text-yellow-500'
               : 'text-zinc-600'
           }`}>
-            {selected?.status ?? 'idle'}
+            {selected ? selectedDisplayStatus : 'idle'}
           </div>
         </div>
 
@@ -921,7 +947,7 @@ export default function App() {
                   <div className="eyebrow"><span className="hero-dot" />ENGINEERING WORKSPACE</div>
                   <h1>{new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening'}. Here's your engineering overview.</h1>
                   <p>Repository health, delivery activity, and deployment status from your connected CodeDeck projects.</p>
-                  {selected && <div className="hero-context"><span className="context-label">ACTIVE PROJECT</span><strong>{selected.repository_name}</strong><span className="context-divider">/</span><span>{selected.status.replaceAll('_', ' ')}</span></div>}
+                  {selected && <div className="hero-context"><span className="context-label">ACTIVE PROJECT</span><strong>{selected.repository_name}</strong><span className="context-divider">/</span><span>{selectedDisplayStatus}</span></div>}
                 </div>
                 <div className="hero-actions">
                   {selected && <button onClick={() => setPage('repository')} className="hero-secondary">Repository details <span>↗</span></button>}
@@ -931,7 +957,7 @@ export default function App() {
 
               <section className="dashboard-metrics" aria-label="Workspace metrics">
                 <article className="metric-card"><div className="metric-top"><span className="metric-symbol">⌂</span><span className="metric-caption">PORTFOLIO</span></div><div className="metric-value">{projects.length}</div><div className="metric-label">Connected projects</div></article>
-                <article className="metric-card"><div className="metric-top"><span className="metric-symbol indigo">⌘</span><span className="metric-caption">SELECTED PROJECT</span></div><div className="metric-value metric-word">{selected?.status?.replaceAll('_', ' ') ?? '—'}</div><div className="metric-label">Repository status</div></article>
+                <article className="metric-card"><div className="metric-top"><span className="metric-symbol indigo">⌘</span><span className="metric-caption">SELECTED PROJECT</span></div><div className="metric-value metric-word">{selectedDisplayStatus}</div><div className="metric-label">Repository status</div></article>
                 <article className="metric-card"><div className="metric-top"><span className="metric-symbol cyan">◇</span><span className="metric-caption">LATEST SCAN</span></div><div className="metric-value">{repositoryIntel?.vulnerability_analysis?.status === 'available' ? repositoryIntel.vulnerability_analysis.vulnerability_count : '—'}</div><div className="metric-label">Advisories · selected repo</div></article>
                 <article className="metric-card"><div className="metric-top"><span className="metric-symbol green">⇧</span><span className="metric-caption">DELIVERY</span></div><div className="metric-value">{deployments.filter(item => ['QUEUED', 'RUNNING', 'BUILDING', 'DEPLOYING', 'VERIFYING'].includes(item.status)).length}</div><div className="metric-label">Active project operations</div></article>
               </section>
@@ -947,7 +973,7 @@ export default function App() {
                     <button key={project.id} onClick={() => loadProject(project, true).catch(err => setError(String(err.message || err)))} className={`project-row ${selected?.id === project.id ? 'selected' : ''}`}>
                       <span className="project-avatar" aria-hidden="true">{project.repository_name.slice(0, 1).toUpperCase()}</span>
                       <span className="project-main"><strong>{project.repository_name}</strong><small>{project.repository_url.replace(/^https?:\/\//, '')}</small></span>
-                      <span className={`project-status ${project.status === 'ready' || project.status === 'staging_healthy' || project.status === 'release_approved' ? 'healthy' : project.status === 'failed' ? 'failed' : ''}`}><i />{project.status === 'release_approved' ? 'release approved by manager' : project.status.replaceAll('_', ' ')}</span>
+                      <span className={`project-status ${(selected?.id === project.id ? selectedDisplayStatus : project.status.replaceAll('_', ' ')) === 'release approved by manager' || project.status === 'ready' || project.status === 'staging_healthy' || project.status === 'production_healthy' ? 'healthy' : project.status === 'failed' || project.status === 'production_failed' ? 'failed' : ''}`}><i />{selected?.id === project.id ? selectedDisplayStatus : project.status === 'release_approved' ? 'release approved by manager' : project.status === 'production_healthy' ? 'in production' : project.status.replaceAll('_', ' ')}</span>
                       <span className="project-date">{project.created_at ? new Date(project.created_at).toLocaleDateString() : '—'}</span>
                       <span className="project-arrow">›</span>
                     </button>

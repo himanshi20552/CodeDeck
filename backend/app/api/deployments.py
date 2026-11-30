@@ -566,7 +566,11 @@ def initiate_production(project_id: int, background_tasks: BackgroundTasks, db: 
     if approval is None:
         raise HTTPException(status_code=409, detail="A manager-approved release is required before production can start")
     if approval.comments and approval.comments.startswith("[DEMO MODE]"):
-        raise HTTPException(status_code=409, detail="Demo approvals cannot initiate a production deployment")
+        # The unauthenticated demo path is never accepted outside its explicit
+        # development-only configuration. Within that mode, it intentionally
+        # exercises the same guarded worker promotion as a real approval.
+        if not (settings.release_approval_demo_mode and settings.codedeck_environment == "development"):
+            raise HTTPException(status_code=409, detail="Demo approvals may initiate production only in explicitly enabled development mode")
     if approval.production_deployment_id:
         existing = db.get(Deployment, approval.production_deployment_id)
         if existing and existing.status not in {"FAILED", "CANCELLED"}:

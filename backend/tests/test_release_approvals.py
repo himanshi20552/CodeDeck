@@ -129,7 +129,7 @@ def test_approval_demo_is_disabled_without_explicit_flag(monkeypatch):
     assert exc.value.status_code == 503
 
 
-def test_demo_approval_is_audited_without_starting_production(monkeypatch):
+def test_demo_approval_is_audited_and_can_be_promoted_by_the_developer(monkeypatch):
     from fastapi import BackgroundTasks
 
     monkeypatch.setattr(settings, "release_approval_demo_mode", True)
@@ -167,8 +167,8 @@ def test_demo_approval_is_audited_without_starting_production(monkeypatch):
     workflow = analysis_api.get_release_workflow(project.id, db)
     assert workflow["release"]["approval_status"] == "Approved"
     production_stage = next(stage for stage in workflow["stages"] if stage["id"] == "production")
-    assert production_stage["status"] == "Skipped"
-    assert "not started" in production_stage["output"]
+    assert production_stage["status"] == "Not Started"
+    assert "awaiting production initiation" in production_stage["output"].lower()
     assert db.query(Deployment).filter(Deployment.project_id == project.id,
                                        Deployment.environment == "production").count() == 0
     assert db.query(Deployment).filter(Deployment.project_id == project.id,
@@ -177,6 +177,30 @@ def test_demo_approval_is_audited_without_starting_production(monkeypatch):
                                        Deployment.deployment_type.in_(["remote_cleanup", "remote_autoscaling"])).count() == 0
     history = approvals.approval_history(None, 100, None, db)
     assert history["mode"] == "demo" and history["items"][0]["status"] == "Approved"
+    db.close()
+
+
+def test_development_demo_approval_can_initiate_guarded_remote_production(monkeypatch):
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setattr(settings, "release_approval_demo_mode", True)
+    monkeypatch.setattr(settings, "codedeck_environment", "development")
+    monkeypatch.setattr(settings, "deployment_target", "remote")
+    monkeypatch.setattr(settings, "remote_worker_url", "https://worker.test")
+    monkeypatch.setattr(settings, "remote_worker_token", "worker-test-token")
+    db = Session(); project, staging = release_fixture(db)
+    staging.deployment_type = "remote_staging"
+    staging.status = "SUCCEEDED"
+    staging.details = {"namespace": "demo-stage", "image": "deploymind/demo:d42",
+                       "result": {"commit_id": "abc123", "image": "deploymind/demo:d42"},
+                       "smoke": {"status": "passed"}}
+    approval, _ = request_release_approval(db, project, staging, "developer")
+    decide_release(db, approval.id, decision="approved", approver_identity="Demo Manager (demo)", demo_mode=True)
+    approval.comments = "[DEMO MODE] Demonstration approval action."
+    db.commit()
+    result = deployments.initiate_production(project.id, BackgroundTasks(), db)
+    assert result["status"] == "Production Deploying"
+    assert db.get(Deployment, result["deployment_id"]).deployment_type == "remote_production"
     db.close()
 
 

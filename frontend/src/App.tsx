@@ -683,14 +683,20 @@ export default function App() {
       : 'backend, frontend'
   const latestDeployment = deployments[0]
   const latestStagingDeployment = deployments.find(d => ['remote_staging', 'staging'].includes(d.deployment_type))
+  // Keep a verified staging release actionable even when an unrelated retry
+  // later failed. Deployment history is ordered newest-first.
+  const latestVerifiedStagingDeployment = deployments.find(d =>
+    ['remote_staging', 'staging'].includes(d.deployment_type) &&
+    ['SUCCEEDED', 'healthy', 'staging_healthy'].includes(d.status)
+  )
   const latestApproval = approvalHistory[0]
-  const stagingSucceeded = ['SUCCEEDED', 'healthy', 'staging_healthy'].includes(latestStagingDeployment?.status ?? '')
-  const approvalForCurrentStaging = latestStagingDeployment
-    ? approvalHistory.find(approval => approval.staging_deployment?.id === latestStagingDeployment.id)
+  const stagingSucceeded = Boolean(latestVerifiedStagingDeployment)
+  const approvalForCurrentStaging = latestVerifiedStagingDeployment
+    ? approvalHistory.find(approval => approval.staging_deployment?.id === latestVerifiedStagingDeployment.id)
     : undefined
   const releaseApproved = approvalForCurrentStaging?.status === 'Approved' || selected?.status === 'release_approved'
-  const stagingForCurrentAnalysis = Boolean(stagingSucceeded && analysis?.created_at && latestStagingDeployment?.created_at &&
-    new Date(latestStagingDeployment.created_at).getTime() >= new Date(analysis.created_at).getTime())
+  const stagingForCurrentAnalysis = Boolean(stagingSucceeded && analysis?.created_at && latestVerifiedStagingDeployment?.created_at &&
+    new Date(latestVerifiedStagingDeployment.created_at).getTime() >= new Date(analysis.created_at).getTime())
   const latestDeploymentImage = (latestDeployment?.details as { image?: string } | null)?.image
   const smokeResult = (latestDeployment?.details as { smoke?: Record<string, unknown> } | null)?.smoke
   const remoteApplicationUrl = typeof smokeResult?.url === 'string' ? smokeResult.url : null

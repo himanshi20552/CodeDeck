@@ -417,6 +417,13 @@ def deploy_staging(
     analysis = db.query(Analysis).filter(Analysis.project_id == project_id).first()
     if not analysis:
         return _fail("staging", "Run analysis before deploying")
+    if (analysis.analysis_result or {}).get("requires_reanalysis"):
+        return _fail(
+            "staging",
+            "A newer repository commit was synced after the last analysis.",
+            "Run fresh analysis to regenerate deployment configuration for that exact commit before staging.",
+            status_code=409,
+        )
 
     files = {
         f.filename: f.content
@@ -655,7 +662,7 @@ def list_deployments(project_id: int, db: Session = Depends(get_db)):
     _get_project(project_id, db)
     return (
         db.query(Deployment)
-        .filter(Deployment.project_id == project_id, Deployment.deployment_type.notin_(["remote_analysis", "remote_ai"]))
+        .filter(Deployment.project_id == project_id, Deployment.deployment_type.notin_(["remote_analysis", "remote_ai", "remote_sync"]))
         .order_by(Deployment.created_at.desc())
         .all()
     )

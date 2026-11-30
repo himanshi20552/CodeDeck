@@ -51,7 +51,7 @@ def _workspace_paths(project_id: int) -> list[Path]:
 
 
 def _active(project: Project, db: Session) -> bool:
-    active_statuses = {"analyzing", "deploying", "staging_cancel_requested", "deploying_green"}
+    active_statuses = {"analyzing", "deploying", "staging_cancel_requested", "deploying_green", "syncing"}
     if project.status in active_statuses:
         return True
     if db.query(PipelineStep).filter(PipelineStep.project_id == project.id, PipelineStep.status == "running").first() is not None:

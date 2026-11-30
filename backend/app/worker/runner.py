@@ -307,6 +307,26 @@ def _execute(client: WorkerClient, job: dict) -> None:
     execution_succeeded = False
     partial_result: dict = {}
     try:
+        if payload.get("operation") == "sync_repository":
+            from app.services.github import cleanup_repository, clone_repository, repository_snapshot_metadata
+
+            project_id = int(payload.get("project_id") or 0)
+            repository_url = payload.get("repository_url")
+            if project_id <= 0 or not isinstance(repository_url, str):
+                raise ValueError("Repository sync job is missing its project or repository URL")
+            destination = Path(settings.workspace_dir) / f"project_{project_id}_sync_{job_id}"
+            try:
+                report("Fetching the latest commit from the registered repository")
+                clone_repository(repository_url, destination)
+                snapshot = repository_snapshot_metadata(destination)
+            finally:
+                cleanup_repository(destination)
+            execution_succeeded = True
+            client.post(f"/api/worker/jobs/{job_id}/complete", {
+                "status": "SUCCEEDED", "result": {"snapshot": snapshot},
+            })
+            return
+
         if payload.get("operation") == "cleanup":
             from app.services import kubernetes as k8s_svc
             namespace = str(payload.get("namespace") or "")

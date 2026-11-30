@@ -26,6 +26,7 @@ from app.services.repository_ai import (
 )
 from app.services.deployment_contract import build_deployment_contract
 from app.services.pipeline import upsert_step
+from app.services.repository_sync import apply_repository_sync
 
 router = APIRouter(prefix="/api/projects", tags=["analysis"])
 logger = logging.getLogger("deploymind")
@@ -157,11 +158,60 @@ def start_analysis(project_id: int, db: Session = Depends(get_db)):
     return analysis
 
 
+@router.post("/{project_id}/repository/sync", status_code=202)
+def sync_latest_commit(project_id: int, db: Session = Depends(get_db)):
+    """Fetch the selected repository's current branch and record its Git identity.
+
+    This is intentionally a sync-only action: a new commit must be analyzed
+    again and staging remains a separate explicit action.
+    """
+    project = _get_project(project_id, db)
+    active = db.query(Deployment.id).filter(
+        Deployment.project_id == project_id,
+        Deployment.status.in_(["QUEUED", "RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"]),
+    ).first()
+    if active or project.status in {"analyzing", "deploying", "staging_cancel_requested", "syncing"}:
+        raise HTTPException(status_code=409, detail="Wait for the active analysis or deployment operation to finish before syncing")
+    if settings.deployment_target != "remote":
+        from pathlib import Path
+        from app.services.github import cleanup_repository, clone_repository, repository_snapshot_metadata
+
+        destination = Path(settings.workspace_dir) / f"project_{project_id}_sync"
+        try:
+            clone_repository(project.repository_url, destination)
+            result = apply_repository_sync(db, project, repository_snapshot_metadata(destination))
+            db.commit()
+            return {"status": "SUCCEEDED", **result}
+        finally:
+            cleanup_repository(destination)
+
+    if not settings.remote_worker_url or not settings.remote_worker_token:
+        raise HTTPException(status_code=503, detail="Repository sync requires the configured EC2 worker URL and token")
+    row = Deployment(
+        project_id=project_id,
+        environment="analysis",
+        version="repository-sync",
+        status="QUEUED",
+        deployment_type="remote_sync",
+        details={
+            "target": "aws-ec2-k3s",
+            "previous_project_status": project.status,
+            "logs": [{"message": "Latest commit sync queued for the EC2 worker"}],
+            "worker_payload": {"operation": "sync_repository", "project_id": project_id},
+        },
+    )
+    db.add(row)
+    project.status = "syncing"
+    db.commit()
+    db.refresh(row)
+    return {"status": "QUEUED", "job_id": row.id, "message": "Latest commit sync queued for the EC2 worker"}
+
+
 @router.get("/{project_id}/jobs/{job_id}")
 def get_project_job(project_id: int, job_id: int, db: Session = Depends(get_db)):
     _get_project(project_id, db)
     row = db.get(Deployment, job_id)
-    if row is None or row.project_id != project_id or row.deployment_type not in {"remote_analysis", "remote_ai"}:
+    if row is None or row.project_id != project_id or row.deployment_type not in {"remote_analysis", "remote_ai", "remote_sync"}:
         raise HTTPException(status_code=404, detail="Worker job not found")
     details = row.details if isinstance(row.details, dict) else {}
     logs = details.get("logs") if isinstance(details.get("logs"), list) else []

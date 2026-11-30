@@ -268,6 +268,11 @@ export const startAnalysis = async (id: number, onProgress?: (message: string) =
   if (!analysis) throw new Error('The EC2 worker completed without saving an analysis result.');
   return analysis;
 };
+export const syncLatestCommit = async (id: number, onProgress?: (message: string) => void): Promise<{ changed: boolean; snapshot: Record<string, unknown>; message: string }> => {
+  const response = await request<{ status: string; job_id?: number; changed?: boolean; snapshot?: Record<string, unknown>; message: string }>(`/api/projects/${id}/repository/sync`, { method: 'POST' });
+  if (response.job_id != null) return waitForWorkerJob(id, response.job_id, onProgress);
+  return { changed: Boolean(response.changed), snapshot: response.snapshot ?? {}, message: response.message };
+};
 export const getAnalysis = (id: number) => request<Analysis | null>(`/api/projects/${id}/analysis`);
 export const getPipeline = (id: number) => request<PipelineStep[]>(`/api/projects/${id}/pipeline`);
 export const getReleaseWorkflow = (id: number) => request<ReleaseWorkflow>(`/api/projects/${id}/workflow`);

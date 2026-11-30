@@ -5,7 +5,7 @@ import {
   deployProduction, initiateProduction, listApprovalHistory, deployStaging, getAnalysis,
   getFiles, getHealth, getMonitoringDashboard, getNotifications, markAllNotificationsRead, markNotificationRead, clearReadNotifications, getPipeline, getProject, getSystemStatus,
   listDeployments, listProjects,
-  startAnalysis,
+  startAnalysis, syncLatestCommit,
   type Analysis, type ApprovalSummary, type Deployment, type GeneratedFile,
   type PipelineStep, type Project,
   type RepositoryAnswer, type MonitoringDashboard, type SystemStatus, type AutoscalingConfiguration, type AutoscalingStatus,
@@ -514,6 +514,23 @@ export default function App() {
       await loadMonitoring()
     } catch (err) {
       setMonitoringError(err instanceof Error ? err.message : 'Analysis could not be started')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onSyncLatestCommit() {
+    if (!selected) return
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await syncLatestCommit(selected.id)
+      await loadProject(selected, true)
+      log('Repository', result.message)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Repository sync failed'
+      setError(message)
+      log('Repository', `Sync error: ${message}`)
     } finally {
       setBusy(false)
     }
@@ -1148,9 +1165,10 @@ export default function App() {
               ) : (
                 <>
                   <div className="rounded border border-zinc-800 bg-zinc-900/60 px-4 py-3">
-                    <div className="text-[10px] uppercase tracking-widest text-zinc-600">URL</div>
+                    <div className="flex items-center justify-between gap-3"><div className="text-[10px] uppercase tracking-widest text-zinc-600">URL</div><button disabled={busy} onClick={() => void onSyncLatestCommit()} className="shrink-0 rounded border border-violet-700 px-2.5 py-1 text-[10px] font-semibold text-violet-200 hover:bg-violet-950/50 disabled:opacity-50">{busy ? 'Syncing…' : 'Sync latest commit'}</button></div>
                     <div className="mt-1 break-all text-xs text-sky-400">{selected.repository_url}</div>
                   </div>
+                  {extra.requires_reanalysis === true && <div className="border-l-2 border-amber-400 bg-amber-950/30 px-3 py-2 text-xs text-amber-100">A newer commit was found. Run fresh analysis before staging so generated deployment files match this revision.</div>}
                   {analysis ? (
                     <>
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">

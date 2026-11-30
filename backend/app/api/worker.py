@@ -226,6 +226,10 @@ def _fail_stale_worker_job(db: Session, heartbeat_row: WorkerHeartbeat | None) -
             if project:
                 project.status = "failed"
             upsert_step(db, interrupted.project_id, "Repository Analysis", "failed", error=reason)
+        elif interrupted.deployment_type == "remote_sync":
+            project = db.get(Project, interrupted.project_id)
+            if project and project.status == "syncing":
+                project.status = details.get("previous_project_status") or "ready"
         if interrupted.deployment_type in {"remote_staging", "remote_cleanup", "remote_production"}:
             monitoring_service.process_deployment_outcome(db, interrupted)
         if interrupted.deployment_type in {"remote_staging", "remote_cleanup"}:
@@ -265,6 +269,9 @@ def heartbeat(payload: Heartbeat, db: Session = Depends(get_db)):
                     if project:
                         project.status = "failed"
                     upsert_step(db, interrupted.project_id, "Repository Analysis", "failed", error=details["failure_reason"])
+                elif interrupted.deployment_type == "remote_sync":
+                    if project and project.status == "syncing":
+                        project.status = details.get("previous_project_status") or "ready"
                 if interrupted.deployment_type in {"remote_staging", "remote_cleanup", "remote_production"}:
                     monitoring_service.process_deployment_outcome(db, interrupted)
                 if interrupted.deployment_type in {"remote_staging", "remote_cleanup"}:
@@ -293,7 +300,7 @@ def claim_job(db: Session = Depends(get_db)):
     _fail_stale_worker_job(db, heartbeat_row)
     active_count = db.scalar(
         select(func.count(Deployment.id)).where(
-            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"]),
+            Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai", "remote_sync"]),
             Deployment.status.in_(["RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"]),
         )
     ) or 0
@@ -302,7 +309,7 @@ def claim_job(db: Session = Depends(get_db)):
         return {"job": None}
     row = db.scalar(
         select(Deployment)
-        .where(Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"]), Deployment.status == "QUEUED")
+        .where(Deployment.deployment_type.in_(["remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai", "remote_sync"]), Deployment.status == "QUEUED")
         .order_by(Deployment.created_at.asc(), Deployment.id.asc())
         .with_for_update(skip_locked=True)
         .limit(1)
@@ -477,6 +484,21 @@ def claim_job(db: Session = Depends(get_db)):
         payload["repository_url"] = project.repository_url
         payload["repository_name"] = project.repository_name
         payload["conversation"] = conversation[-6:]
+    if row.deployment_type == "remote_sync":
+        payload = dict(payload)
+        project = db.get(Project, row.project_id)
+        if (payload.get("operation") != "sync_repository" or payload.get("project_id") != row.project_id
+                or project is None or project.status != "syncing"):
+            failure = "Repository sync job failed project or operation validation"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            if project and project.status == "syncing":
+                project.status = details.get("previous_project_status") or "ready"
+            db.commit()
+            return {"job": None}
+        payload["repository_url"] = project.repository_url
     row.status = "RUNNING"
     details["started_at"] = datetime.now(timezone.utc).isoformat()
     details.setdefault("logs", []).append({"time": details["started_at"], "message": "Claimed by remote worker"})
@@ -497,7 +519,7 @@ def claim_job(db: Session = Depends(get_db)):
         # the active job here so a worker crash is still recoverable.
         db.add(WorkerHeartbeat(worker_id=settings.worker_id, details=heartbeat_details))
     project = db.get(Project, row.project_id)
-    if project and row.deployment_type not in {"remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}:
+    if project and row.deployment_type not in {"remote_autoscaling", "remote_production", "remote_analysis", "remote_ai", "remote_sync"}:
         project.status = "deploying"
     db.commit()
     return {"job": {"id": row.id, **payload}}
@@ -582,7 +604,7 @@ def workspace_update(job_id: int, update: WorkspaceUpdate, db: Session = Depends
 @router.post("/jobs/{job_id}/progress", dependencies=[Depends(_authenticate)])
 def update_progress(job_id: int, update: ProgressUpdate, db: Session = Depends(get_db)):
     row = db.get(Deployment, job_id)
-    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}
+    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai", "remote_sync"}
     if row is None or row.deployment_type not in supported:
         raise HTTPException(status_code=404, detail="Deployment job not found")
     if row.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
@@ -604,7 +626,7 @@ def update_progress(job_id: int, update: ProgressUpdate, db: Session = Depends(g
 @router.post("/jobs/{job_id}/complete", dependencies=[Depends(_authenticate)])
 def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db)):
     row = db.get(Deployment, job_id)
-    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai"}
+    supported = {"remote_staging", "remote_cleanup", "remote_autoscaling", "remote_production", "remote_analysis", "remote_ai", "remote_sync"}
     if row is None or row.deployment_type not in supported:
         raise HTTPException(status_code=404, detail="Deployment job not found")
     if row.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
@@ -612,6 +634,37 @@ def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db))
     details = dict(row.details or {})
     if row.deployment_type == "remote_production":
         return _complete_remote_production(db, row, update, details)
+    if row.deployment_type == "remote_sync":
+        details.pop("worker_payload", None)
+        details["result"] = update.result
+        details["failure_reason"] = _redact(update.failure_reason or "") if update.failure_reason else None
+        details["completed_at"] = datetime.now(timezone.utc).isoformat()
+        row.status = update.status
+        row.details = details
+        project = db.get(Project, row.project_id)
+        if project:
+            if update.status == "SUCCEEDED":
+                try:
+                    from app.services.repository_sync import apply_repository_sync
+                    sync_result = apply_repository_sync(
+                        db, project, update.result.get("snapshot") or {},
+                        previous_project_status=details.get("previous_project_status"),
+                    )
+                    details["result"] = {**update.result, **sync_result}
+                    row.details = details
+                except (TypeError, ValueError) as exc:
+                    row.status = "FAILED"
+                    details["failure_reason"] = str(exc)
+                    project.status = details.get("previous_project_status") or "ready"
+            elif project.status == "syncing":
+                project.status = details.get("previous_project_status") or "ready"
+        heartbeat = db.get(WorkerHeartbeat, settings.worker_id)
+        if heartbeat and (heartbeat.details or {}).get("active_job_id") == row.id:
+            heartbeat_details = dict(heartbeat.details or {})
+            heartbeat_details.pop("active_job_id", None)
+            heartbeat.details = heartbeat_details
+        db.commit()
+        return {"ok": True}
     if row.deployment_type in {"remote_analysis", "remote_ai"}:
         details.pop("worker_payload", None)
         details["result"] = update.result

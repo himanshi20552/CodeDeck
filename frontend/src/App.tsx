@@ -375,7 +375,7 @@ export default function App() {
   // Poll serially while a server-side operation is active. Stop after 30 minutes.
   useEffect(() => {
     if (!selected) return
-    const isBusy = selected.status === 'deploying' || selected.status === 'staging_cancel_requested' || selected.status === 'deploying_green' || selected.status === 'analyzing'
+    const isBusy = selected.status === 'deploying' || selected.status === 'staging_cancel_requested' || selected.status === 'deploying_green' || selected.status === 'production_deploying' || selected.status === 'analyzing'
     if (!isBusy) {
       delete pollStartedAt.current[selected.id]
       return
@@ -398,7 +398,7 @@ export default function App() {
         setPipeline(freshPipeline)
         setDeployments(freshDeployments)
         setProjects(current => current.map(project => project.id === fresh.id ? fresh : project))
-        const operationActive = ['deploying', 'staging_cancel_requested', 'deploying_green', 'analyzing'].includes(fresh.status)
+        const operationActive = ['deploying', 'staging_cancel_requested', 'deploying_green', 'production_deploying', 'analyzing'].includes(fresh.status)
         if (!operationActive) {
           await loadProject(fresh)
           return
@@ -686,18 +686,27 @@ export default function App() {
   // later failed. Deployment history is ordered newest-first.
   const latestVerifiedStagingDeployment = deployments.find(d =>
     ['remote_staging', 'staging'].includes(d.deployment_type) &&
-    ['SUCCEEDED', 'healthy', 'staging_healthy'].includes(d.status)
+    ['SUCCEEDED', 'HEALTHY', 'STAGING_HEALTHY'].includes(d.status.toUpperCase())
   )
   const latestApproval = approvalHistory[0]
   const stagingSucceeded = Boolean(latestVerifiedStagingDeployment)
   const approvalForCurrentStaging = latestVerifiedStagingDeployment
     ? approvalHistory.find(approval => approval.staging_deployment?.id === latestVerifiedStagingDeployment.id)
     : undefined
-  const releaseApproved = approvalForCurrentStaging?.status === 'Approved' || selected?.status === 'release_approved'
+  const awaitingManagerApproval = approvalForCurrentStaging?.status === 'Awaiting Approval'
+  const releaseApproved = approvalForCurrentStaging?.status === 'Approved' && approvalForCurrentStaging.decision === 'approved'
+  // A staging completion already creates release tracking in "Verification
+  // Pending". That is precisely the state the developer action advances to
+  // the manager's inbox; it must not hide the request button.
+  const canRequestManagerApproval = stagingSucceeded && (!approvalForCurrentStaging || ['Draft', 'Staging', 'Verification Pending'].includes(approvalForCurrentStaging.status))
   const stagingForCurrentAnalysis = Boolean(stagingSucceeded && analysis?.created_at && latestVerifiedStagingDeployment?.created_at &&
     new Date(latestVerifiedStagingDeployment.created_at).getTime() >= new Date(analysis.created_at).getTime())
   const latestDeploymentImage = (latestDeployment?.details as { image?: string } | null)?.image
-  const smokeResult = (latestDeployment?.details as { smoke?: Record<string, unknown> } | null)?.smoke
+  const stagingDetails = (latestVerifiedStagingDeployment?.details ?? {}) as {
+    smoke?: Record<string, unknown>; smoke_test?: Record<string, unknown>;
+    result?: { smoke?: Record<string, unknown> }
+  }
+  const smokeResult = stagingDetails.smoke ?? stagingDetails.smoke_test ?? stagingDetails.result?.smoke
   const remoteApplicationUrl = typeof smokeResult?.url === 'string' ? smokeResult.url : null
   const failureAnalysis = (latestDeployment?.details as { failure_analysis?: Record<string, unknown> } | null)?.failure_analysis
   const stagingStep = pipelineMap['Staging']
@@ -1396,16 +1405,22 @@ export default function App() {
                     )
                   })}
 
-                  {stagingSucceeded && !approvalForCurrentStaging && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
-                      <div><div className="text-sm font-semibold text-sky-200">Staging is ready for review</div><p className="mt-1 text-xs text-zinc-400">Send this release to the manager approval inbox. Production will remain gated until a manager decides.</p></div>
-                      <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Sending request…' : 'Request manager approval'}</button>
+                  {canRequestManagerApproval && (
+                    <div className="rounded border border-sky-800/40 bg-sky-950/20 p-4">
+                      <div className="text-sm font-semibold text-sky-200">Staging is ready for manager review</div>
+                      <p className="mt-1 text-xs text-zinc-400">Request approval beside the deployed application below. Production remains gated until the manager decides in the mobile app.</p>
                     </div>
                   )}
-                  {releaseApproved && approvalForCurrentStaging?.status === 'Approved' && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-violet-800/40 bg-violet-950/20 p-4">
-                      <div><div className="text-sm font-semibold text-violet-200">Manager approved this release</div><p className="mt-1 text-xs text-zinc-400">Production has not started. Review the approved staging image, then initiate promotion when ready.</p></div>
-                      <button onClick={onInitiateProduction} disabled={deployingProd} className="rounded bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-600 disabled:opacity-50">{deployingProd ? 'Starting production…' : 'Initiate production'}</button>
+                  {awaitingManagerApproval && (
+                    <div className="rounded border border-amber-800/40 bg-amber-950/20 p-4">
+                      <div className="text-sm font-semibold text-amber-200">Awaiting manager approval</div>
+                      <p className="mt-1 text-xs text-zinc-400">The release is in the manager mobile inbox. Production cannot start until it is approved.</p>
+                    </div>
+                  )}
+                  {releaseApproved && (
+                    <div className="rounded border border-violet-800/40 bg-violet-950/20 p-4">
+                      <div className="text-sm font-semibold text-violet-200">Release approved by manager</div>
+                      <p className="mt-1 text-xs text-zinc-400">The approved staging image is ready for a deliberate production promotion.</p>
                     </div>
                   )}
                   {latestApproval && ['Production Deploying', 'Production Healthy', 'Failed', 'Rolled Back'].includes(latestApproval.status) && (
@@ -1482,10 +1497,20 @@ export default function App() {
                         {cancelingStaging || selected.status === 'staging_cancel_requested' ? 'Canceling Staging…' : 'Cancel Staging'}
                       </button>
                     )}
-                    {deploymentTarget === 'remote' && remoteApplicationUrl && ['staging_healthy', 'release_approved'].includes(selected.status) && (
+                    {remoteApplicationUrl && (
                       <a href={remoteApplicationUrl} target="_blank" rel="noopener noreferrer" className="rounded bg-purple-700 px-4 py-2 text-xs font-medium text-white hover:bg-purple-600">
                         Open Deployed Application
                       </a>
+                    )}
+                    {canRequestManagerApproval && (
+                      <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">
+                        {deployingProd ? 'Sending request…' : 'Request manager approval'}
+                      </button>
+                    )}
+                    {releaseApproved && (
+                      <button onClick={onInitiateProduction} disabled={deployingProd} className="rounded bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-600 disabled:opacity-50">
+                        {deployingProd ? 'Starting production…' : 'Initiate production'}
+                      </button>
                     )}
                   </div>
 

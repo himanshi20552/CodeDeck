@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Analysis, AutoscalingEvent, Deployment, MonitoringAlert, MonitoringEvent, PipelineStep, Project
+from app.services.notifications import create_notification
 
 try:
     from watchdog.events import (
@@ -73,6 +74,10 @@ def upsert_alert(db: Session, *, fingerprint: str, source: str, alert_type: str,
                               occurrence_count=1, is_resolved=False, first_seen=now, last_seen=now)
         db.add(row)
         db.flush()
+        create_notification(db, event_key=f"alert:{fingerprint}:{now.isoformat()}",
+                            notification_type=alert_type, title=title,
+                            message=message, severity=severity, project_id=project_id,
+                            deployment_id=deployment_id)
         return row
     if _is_newer(now, row.last_seen):
         row.occurrence_count += 1

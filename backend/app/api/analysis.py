@@ -11,7 +11,6 @@ from app.api.schemas import (
     DeploymentContractOut,
     EvaluationOut,
     GeneratedFileOut,
-    GeneratedTestRunOut,
     PipelineStepOut,
     QuestionRequest,
     RepositoryAnswerOut,
@@ -24,7 +23,6 @@ from app.services.repository_ai import (
     answer_repository_question,
     ensure_repository_index,
     evaluate_repository_index,
-    run_ai_generated_tests,
 )
 from app.services.deployment_contract import build_deployment_contract
 from app.services.pipeline import upsert_step
@@ -384,8 +382,10 @@ def get_release_workflow(project_id: int, db: Session = Depends(get_db)):
         production_output = "Approved release is healthy in production."
         prod_time = latest_approval.updated_at
     elif latest_approval and latest_approval.status == "Approved":
-        production_status = "Skipped"
-        production_output = "Demo approval was recorded; production promotion was not started."
+        demo_approval = bool(latest_approval.comments and latest_approval.comments.startswith("[DEMO MODE]"))
+        production_status = "Skipped" if demo_approval else "Queued"
+        production_output = ("Demo approval was recorded; production promotion was not started." if demo_approval
+                             else "Manager approval is recorded; production awaits an explicit initiation action.")
         prod_time = None
     elif latest_approval and latest_approval.status == "Production Deploying":
         production_status = "Running"
@@ -511,7 +511,8 @@ def ask_repository_question(project_id: int, body: QuestionRequest, db: Session 
             details={"target": "aws-ec2-k3s", "operation": "repository_question",
                      "logs": [{"message": "Repository question queued for the EC2 worker"}],
                      "worker_payload": {"operation": "repository_question", "project_id": project_id,
-                                        "question": body.question.strip()}},
+                                        "question": body.question.strip(),
+                                        "conversation": [turn.model_dump() for turn in body.conversation[-6:]]}},
         )
         db.add(row)
         db.commit()
@@ -521,7 +522,8 @@ def ask_repository_question(project_id: int, body: QuestionRequest, db: Session 
     payload = dict(analysis.analysis_result or {})
     payload["repository_url"] = project.repository_url
     ensure_repository_index(project_id, project.repository_url)
-    return answer_repository_question(project_id, body.question.strip(), payload)
+    return answer_repository_question(project_id, body.question.strip(), payload,
+                                      conversation=[turn.model_dump() for turn in body.conversation[-6:]])
 
 
 @router.get("/{project_id}/evaluation", response_model=EvaluationOut)
@@ -541,18 +543,3 @@ def get_evaluation(project_id: int, db: Session = Depends(get_db)):
     return report
 
 
-@router.post("/{project_id}/ai-tests", response_model=GeneratedTestRunOut)
-def run_ai_tests(project_id: int, db: Session = Depends(get_db)):
-    project = _get_project(project_id, db)
-    analysis = db.query(Analysis).filter(Analysis.project_id == project_id).first()
-    if not analysis:
-        raise HTTPException(status_code=400, detail="Run analysis before AI-generated tests")
-
-    payload = dict(analysis.analysis_result or {})
-    payload["repository_url"] = project.repository_url
-    ensure_repository_index(project_id, project.repository_url)
-    result = run_ai_generated_tests(project_id, project.repository_url, payload)
-    payload["ai_test_result"] = result.model_dump()
-    analysis.analysis_result = payload
-    db.commit()
-    return result

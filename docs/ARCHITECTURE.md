@@ -29,7 +29,6 @@ The backend exposes several modular routers to handle different domains of the p
 - `POST /projects/{project_id}/analyze`: Trigger repository analysis.
 - `GET /projects/{project_id}/status`: Check analysis and deployment status.
 - `POST /projects/{project_id}/qa`: Interact with the RAG Q&A system.
-- `POST /projects/{project_id}/tests`: Generate AI tests for the project.
 - `POST /projects/{project_id}/deploy`: Trigger staging deployment (Docker & Kubernetes).
 - `GET /health`: System health and status check.
 
@@ -127,7 +126,7 @@ The architecture is designed for extensibility:
 **Current Scope:**
 - Full pipeline execution for supported Python frameworks (FastAPI, Flask) and standard Dockerfiles.
 - Local Kubernetes deployment via `kind`.
-- AI-assisted Q&A and test generation.
+- AI-assisted repository Q&A and deployment failure analysis.
 
 **Future Scope:**
 - Cloud provider integrations (EKS, GKE, AKS).

@@ -190,6 +190,8 @@ def _execute(client: WorkerClient, job: dict) -> None:
                     analysis=payload.get("analysis") or {},
                     dockerfile=payload.get("dockerfile") or "",
                     k8s_files=payload.get("k8s_files") or {},
+                    staging_image=payload.get("staging_image"),
+                    staging_commit_id=payload.get("staging_commit_id"),
                 )
                 production_data = production.model_dump(mode="json")
                 partial_result["production"] = production_data
@@ -232,7 +234,8 @@ def _execute(client: WorkerClient, job: dict) -> None:
             report("Indexing repository and preparing a grounded answer on the EC2 worker")
             context = dict(payload.get("analysis") or {})
             context["repository_url"] = payload["repository_url"]
-            result = answer_repository_question(int(payload["project_id"]), payload["question"], context)
+            result = answer_repository_question(int(payload["project_id"]), payload["question"], context,
+                                                conversation=payload.get("conversation") or [])
             execution_succeeded = True
             client.post(f"/api/worker/jobs/{job_id}/complete", {
                 "status": "SUCCEEDED", "result": result.model_dump(mode="json"),
@@ -264,6 +267,17 @@ def _execute(client: WorkerClient, job: dict) -> None:
             return
         message = str(exc).replace(settings.github_token, "[REDACTED]") if settings.github_token else str(exc)
         logger.exception("deployment job %s failed", job_id)
+        # Staging uses one namespace per project attempt. Remove partially
+        # applied application resources after a failed run while retaining PVCs.
+        if payload.get("operation") is None and isinstance(payload.get("namespace"), str):
+            try:
+                from app.services.kubernetes import cleanup_namespace_resources
+                with use_deployment_target("remote"):
+                    cleanup = cleanup_namespace_resources(payload["namespace"])
+                partial_result["failure_cleanup"] = {"status": "SUCCEEDED", **cleanup}
+            except Exception as cleanup_exc:
+                logger.warning("failed to clean partial staging namespace for job %s: %s", job_id, type(cleanup_exc).__name__)
+                partial_result["failure_cleanup"] = {"status": "FAILED", "error": str(cleanup_exc)[-1000:]}
         try:
             client.post(
                 f"/api/worker/jobs/{job_id}/complete",
@@ -277,6 +291,9 @@ def _execute(client: WorkerClient, job: dict) -> None:
 
 
 def main() -> None:
+    # kubectl 1.33+ loads optional user preferences from ~/.kube/kuberc by
+    # default. The worker runs as a service account and does not use them.
+    os.environ["KUBERC"] = "off"
     if not settings.remote_worker_url or not settings.remote_worker_token:
         raise SystemExit("REMOTE_WORKER_URL and REMOTE_WORKER_TOKEN must be configured for the worker")
     client = WorkerClient()

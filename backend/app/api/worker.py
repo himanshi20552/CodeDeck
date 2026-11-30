@@ -15,9 +15,14 @@ from app.db.database import get_db
 from app.db.models import Analysis, Deployment, GeneratedFile, Project, ReleaseApproval, WorkerHeartbeat
 from app.services.pipeline import upsert_step
 from app.services.monitoring import monitoring_service
+from app.services.notifications import create_notification
+from app.services.failure_explanations import explain_deployment_failure
 
 
 def _fail_remote_production(db: Session, row: Deployment, reason: str) -> None:
+    details = dict(row.details or {})
+    details["failure_analysis"] = explain_deployment_failure(reason, details.get("logs"))
+    row.details = details
     approval_id = (row.details or {}).get("approval_id")
     approval = db.get(ReleaseApproval, approval_id) if isinstance(approval_id, int) else None
     if approval and approval.status == "Production Deploying":
@@ -28,6 +33,10 @@ def _fail_remote_production(db: Session, row: Deployment, reason: str) -> None:
     if project:
         project.status = "production_failed"
     upsert_step(db, row.project_id, "Production", "failed", error=reason[:4000])
+    if isinstance(approval_id, int):
+        create_notification(db, event_key=f"production:{row.id}:failed", notification_type="production_failed",
+                            title="Production deployment failed", message=reason[:1900], severity="critical",
+                            project_id=row.project_id, deployment_id=row.id, approval_id=approval_id)
 
 
 def _complete_remote_production(db: Session, row: Deployment, update: "Completion", details: dict) -> dict:
@@ -83,6 +92,11 @@ def _complete_remote_production(db: Session, row: Deployment, update: "Completio
         project = db.get(Project, row.project_id)
         if project:
             project.status = "production_healthy"
+        create_notification(db, event_key=f"production:{row.id}:succeeded", notification_type="production_succeeded",
+                            title="Production deployment successful",
+                            message=f"{production.get('app_name') or 'Application'} is healthy on GREEN and passed post-switch verification.",
+                            severity="success", project_id=row.project_id, deployment_id=green.id,
+                            approval_id=approval_id)
         upsert_step(db, row.project_id, "Production", "completed", result="Remote GREEN rollout and traffic switch passed smoke verification")
         upsert_step(db, row.project_id, "Completed", "completed", result="Production active on GREEN")
         monitoring_service.process_deployment_outcome(db, green)
@@ -100,7 +114,12 @@ def _complete_remote_production(db: Session, row: Deployment, update: "Completio
         project = db.get(Project, row.project_id)
         if project:
             project.status = "production_failed"
+        details["failure_analysis"] = explain_deployment_failure(reason, details.get("logs"))
         upsert_step(db, row.project_id, "Production", "failed", error=reason)
+        create_notification(db, event_key=f"production:{row.id}:failed", notification_type="production_failed",
+                            title="Production deployment failed", message=reason[:1900], severity="critical",
+                            project_id=row.project_id, deployment_id=green.id,
+                            approval_id=approval_id if isinstance(approval_id, int) else None)
         monitoring_service.process_deployment_outcome(db, green)
     details.pop("worker_payload", None)
     details.update({"result": result, "failure_reason": None if success else reason,
@@ -153,9 +172,9 @@ class WorkspaceUpdate(BaseModel):
     files: dict[str, str] | None = None
 
 
-def _redact(message: str) -> str:
+def _redact(message: str, max_length: int = 1000) -> str:
     message = re.sub(r"(gh[pousr]_[A-Za-z0-9_]{20,})", "[REDACTED]", message)
-    return message[:1000]
+    return message[:max_length]
 
 
 def _fail_stale_worker_job(db: Session, heartbeat_row: WorkerHeartbeat | None) -> None:
@@ -372,6 +391,26 @@ def claim_job(db: Session = Depends(get_db)):
             _fail_remote_production(db, row, failure)
             db.commit()
             return {"job": None}
+        staging_details = staging.details if isinstance(staging.details, dict) else {}
+        staging_result = staging_details.get("result") if isinstance(staging_details.get("result"), dict) else {}
+        staging_image = staging_details.get("image") or staging_result.get("image")
+        staging_commit_id = staging_result.get("commit_id")
+        from app.agents.kubernetes_agent import sanitize_name
+        expected_prefix = f"deploymind/{sanitize_name(project.repository_name)}:"
+        if (not isinstance(staging_image, str) or not staging_image.startswith(expected_prefix)
+                or not re.fullmatch(r"deploymind/[a-z0-9][a-z0-9._-]*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", staging_image)
+                or not isinstance(staging_commit_id, str) or not staging_commit_id
+                or approval.commit_id != staging_commit_id
+                or details.get("staging_image") != staging_image
+                or details.get("staging_commit_id") != staging_commit_id):
+            failure = "Verified staging image is missing or does not match this application; production will not rebuild a different artifact"
+            row.status = "FAILED"
+            details.pop("worker_payload", None)
+            details.update({"failure_reason": failure, "completed_at": datetime.now(timezone.utc).isoformat()})
+            row.details = details
+            _fail_remote_production(db, row, failure)
+            db.commit()
+            return {"job": None}
         payload.update({
             "repository_url": project.repository_url,
             "repository_name": project.repository_name,
@@ -379,6 +418,8 @@ def claim_job(db: Session = Depends(get_db)):
             "dockerfile": files["Dockerfile"],
             "k8s_files": {name: content for name, content in files.items() if name.lower().endswith((".yaml", ".yml"))},
             "namespace": settings.k8s_namespace,
+            "staging_image": staging_image,
+            "staging_commit_id": staging_commit_id,
         })
     if row.deployment_type == "remote_analysis":
         payload = dict(payload)
@@ -402,9 +443,10 @@ def claim_job(db: Session = Depends(get_db)):
         project = db.get(Project, row.project_id)
         analysis = db.query(Analysis).filter(Analysis.project_id == row.project_id).first()
         question = payload.get("question")
+        conversation = payload.get("conversation", [])
         if (payload.get("operation") != "repository_question" or payload.get("project_id") != row.project_id
                 or project is None or analysis is None or not isinstance(question, str)
-                or not question.strip() or len(question) > 3000):
+                or not question.strip() or len(question) > 2000 or not isinstance(conversation, list) or len(conversation) > 8):
             failure = "Repository AI job failed project, analysis, or question validation"
             row.status = "FAILED"
             details.pop("worker_payload", None)
@@ -417,10 +459,18 @@ def claim_job(db: Session = Depends(get_db)):
         payload["analysis"] = ai_context
         payload["repository_url"] = project.repository_url
         payload["repository_name"] = project.repository_name
+        payload["conversation"] = conversation[-6:]
     row.status = "RUNNING"
     details["started_at"] = datetime.now(timezone.utc).isoformat()
     details.setdefault("logs", []).append({"time": details["started_at"], "message": "Claimed by remote worker"})
     row.details = details
+    if row.deployment_type == "remote_production":
+        approval_id = details.get("approval_id")
+        create_notification(db, event_key=f"production:{row.id}:started", notification_type="production_started",
+                            title="Production deployment started",
+                            message="The EC2 worker has started the approved production rollout.",
+                            project_id=row.project_id, deployment_id=row.id,
+                            approval_id=approval_id if isinstance(approval_id, int) else None)
     heartbeat_details = dict(heartbeat_row.details or {}) if heartbeat_row else {}
     heartbeat_details["active_job_id"] = row.id
     if heartbeat_row:
@@ -573,7 +623,9 @@ def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db))
     details["ingress_hostname"] = (update.result.get("smoke") or {}).get("url")
     details["smoke_test"] = update.result.get("smoke")
     details["smoke"] = update.result.get("smoke")
-    details["failure_reason"] = _redact(update.failure_reason or "") if update.failure_reason else None
+    details["failure_reason"] = _redact(update.failure_reason or "", max_length=4000) if update.failure_reason else None
+    if update.status == "FAILED":
+        details["failure_analysis"] = explain_deployment_failure(details["failure_reason"], details.get("logs"))
     details["completed_at"] = datetime.now(timezone.utc).isoformat()
     row.status = update.status
     row.details = details
@@ -581,6 +633,11 @@ def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db))
         from app.services.release_approvals import finish_staging_tracking
         finish_staging_tracking(db, row, success=update.status == "SUCCEEDED",
                                 failure_reason=details.get("failure_reason"))
+        if update.status == "FAILED":
+            create_notification(db, event_key=f"deployment:{row.id}:failed", notification_type="deployment_failed",
+                                title="Staging deployment failed",
+                                message=(details.get("failure_reason") or "The EC2 worker reported a staging failure.")[:1900],
+                                severity="critical", project_id=row.project_id, deployment_id=row.id)
     monitoring_service.process_deployment_outcome(db, row)
     heartbeat_row = db.get(WorkerHeartbeat, settings.worker_id)
     if heartbeat_row and (heartbeat_row.details or {}).get("active_job_id") == row.id:

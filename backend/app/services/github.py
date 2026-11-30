@@ -73,17 +73,39 @@ def repository_snapshot_metadata(path: Path) -> dict:
     message = git("log", "-1", "--format=%s")
     tracked = git("ls-files")
     files = tracked.splitlines() if tracked else []
+    parent = git("rev-parse", "--verify", "HEAD^")
+    changes = git("diff", "--name-status", "HEAD^", "HEAD") if parent else None
+    added: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+    if changes:
+        for row in changes.splitlines():
+            parts = row.split("\t")
+            if len(parts) < 2:
+                continue
+            status, path = parts[0], parts[-1]
+            if status.startswith("A"):
+                added.append(path)
+            elif status.startswith("D"):
+                deleted.append(path)
+            else:
+                modified.append(path)
+    comparison_available = bool(parent and changes is not None)
+    change_summary = (
+        f"Compared this commit with its parent: {len(added)} added, {len(modified)} modified, {len(deleted)} deleted file(s)."
+        if comparison_available else "Only the current shallow repository snapshot is available; no parent revision was found."
+    )
     return {
         "branch": branch or None,
         "commit_id": commit or None,
         "commit_message": message or None,
         "files": files,
         "file_count": len(files),
-        "comparison_available": False,
-        "added": [],
-        "modified": [],
-        "deleted": [],
-        "change_summary": "Only the current shallow repository snapshot is retained; no historical revision comparison is available.",
+        "comparison_available": comparison_available,
+        "added": added,
+        "modified": modified,
+        "deleted": deleted,
+        "change_summary": change_summary,
     }
 
 
@@ -106,7 +128,7 @@ def clone_repository(url: str, dest: Path) -> Path:
             env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
             env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {credential}"
         proc = subprocess.run(
-            ["git", "clone", "--depth", "1", "--single-branch", _clone_url(url), str(dest)],
+            ["git", "clone", "--depth", "2", "--single-branch", _clone_url(url), str(dest)],
             capture_output=True,
             text=True,
             timeout=settings.repository_clone_timeout,

@@ -11,7 +11,8 @@ from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import Deployment, Project, ReleaseApproval, ReleaseApprovalEvent
 from app.services.pipeline import upsert_step
-from app.services.release_approvals import decide_release, request_release_approval
+from app.services.notifications import create_notification
+from app.services.release_approvals import decide_release, expire_pending_approvals, request_release_approval
 
 router = APIRouter(prefix="/api", tags=["release-approvals"])
 
@@ -102,6 +103,8 @@ def _ensure_production_available() -> None:
 def submit_approval_request(project_id: int, body: ApprovalRequest,
                             requester_identity: str | None = Header(default=None, alias="X-Requester-Identity"),
                             db: Session = Depends(get_db)):
+    if expire_pending_approvals(db):
+        db.commit()
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -114,6 +117,11 @@ def submit_approval_request(project_id: int, body: ApprovalRequest,
         raise HTTPException(status_code=409, detail=f"Release {active.id} is already {active.status.lower()}")
     try:
         approval, created = request_release_approval(db, project, staging, requester_identity)
+        if created:
+            create_notification(db, event_key=f"approval:{approval.id}:requested", notification_type="approval_requested",
+                                title="Release approval requested",
+                                message=f"{project.repository_name} is ready for manager review.",
+                                project_id=project.id, deployment_id=staging.id, approval_id=approval.id)
         db.commit()
     except ValueError as exc:
         db.rollback()
@@ -127,6 +135,8 @@ def submit_approval_request(project_id: int, body: ApprovalRequest,
 @router.get("/approvals/pending")
 def list_pending_approvals(authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
     mode = _manager_read_auth(authorization)
+    if expire_pending_approvals(db):
+        db.commit()
     rows = db.query(ReleaseApproval).filter(ReleaseApproval.status == "Awaiting Approval").order_by(ReleaseApproval.requested_at.asc(), ReleaseApproval.id.asc()).all()
     return {"items": [_approval_detail(db, row) for row in rows], "count": len(rows), "mode": mode}
 
@@ -135,6 +145,8 @@ def list_pending_approvals(authorization: str | None = Header(default=None), db:
 def approval_history(project_id: int | None = None, limit: int = Query(default=100, ge=1, le=500),
                      authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
     mode = _manager_read_auth(authorization)
+    if expire_pending_approvals(db):
+        db.commit()
     query = db.query(ReleaseApproval)
     if project_id is not None:
         query = query.filter(ReleaseApproval.project_id == project_id)
@@ -145,6 +157,8 @@ def approval_history(project_id: int | None = None, limit: int = Query(default=1
 @router.get("/approvals/{approval_id}")
 def get_approval(approval_id: int, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
     _manager_read_auth(authorization)
+    if expire_pending_approvals(db):
+        db.commit()
     approval = db.get(ReleaseApproval, approval_id)
     if approval is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
@@ -154,12 +168,19 @@ def get_approval(approval_id: int, authorization: str | None = Header(default=No
 def _decision(approval_id: int, decision: str, body: DecisionRequest, background_tasks: BackgroundTasks,
               authorization: str | None, approver_identity: str | None, db: Session) -> dict:
     actor, demo_mode = _manager_decision_auth(authorization, approver_identity)
+    if expire_pending_approvals(db):
+        db.commit()
     approval = db.query(ReleaseApproval).filter(ReleaseApproval.id == approval_id).with_for_update().first()
     if approval is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
     if decision == "approved":
         if not demo_mode:
             _ensure_production_available()
+            if settings.deployment_target == "remote":
+                # Validate the staged artifact before recording an approval or
+                # transitioning the release into Production Deploying.
+                from app.api.deployments import validate_remote_production_candidate
+                validate_remote_production_candidate(db, approval)
     if decision == "rejected" and not (body.comments and body.comments.strip()):
         raise HTTPException(status_code=422, detail="A reason is required to reject a release")
     try:
@@ -175,15 +196,20 @@ def _decision(approval_id: int, decision: str, body: DecisionRequest, background
                         else "Release rejected in demo mode; production deployment was not started")
         elif decision == "approved":
             if project:
-                project.status = "production_deploying"
-            upsert_step(db, approval.project_id, "Production", "running", result=f"Release approved by {actor}; production rollout queued")
-            if settings.deployment_target == "remote":
-                from app.api.deployments import queue_remote_production
-                queue_remote_production(db, approval)
+                project.status = "staging_healthy"
+            upsert_step(db, approval.project_id, "Production", "pending", result=f"Release approved by {actor}; awaiting production initiation")
         else:
             if project:
                 project.status = "release_rejected"
             upsert_step(db, approval.project_id, "Production", "warning", result="Release rejected; no production deployment was started")
+        create_notification(db, event_key=f"approval:{approval.id}:{decision}",
+                            notification_type=f"release_{decision}",
+                            title="Release approved" if decision == "approved" else "Release rejected",
+                            message=(f"{project.repository_name if project else 'Release'} was approved by {actor}." if decision == "approved"
+                                     else f"{project.repository_name if project else 'Release'} was rejected: {body.comments.strip()}"),
+                            severity="info" if decision == "approved" else "warning",
+                            project_id=approval.project_id, deployment_id=approval.staging_deployment_id,
+                            approval_id=approval.id)
         db.commit()
     except LookupError as exc:
         db.rollback()
@@ -194,10 +220,6 @@ def _decision(approval_id: int, decision: str, body: DecisionRequest, background
     except HTTPException:
         db.rollback()
         raise
-    if decision == "approved" and not demo_mode:
-        if settings.deployment_target != "remote":
-            from app.api.deployments import _bg_deploy_production
-            background_tasks.add_task(_bg_deploy_production, approval.project_id, approval.id)
     db.refresh(approval)
     response = _approval_detail(db, approval)
     response["demo_mode"] = demo_mode

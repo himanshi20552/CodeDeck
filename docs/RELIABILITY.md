@@ -11,9 +11,9 @@ Database connection attempts are bounded by `DATABASE_CONNECT_TIMEOUT` (default 
 
 ## Timeouts, retries and cancellation
 
-Repository test execution and Docker/Kubernetes subprocesses use operation-specific timeouts. The OpenAI-compatible SDK owns a bounded retry policy; provider fallback occurs only after errors, and Groq model alternatives are attempted only for model-not-found responses. Invalid requests and configuration are not retried.
+Docker/Kubernetes subprocesses use operation-specific timeouts. The OpenAI-compatible SDK owns a bounded retry policy; provider fallback occurs only after errors, and Groq model alternatives are attempted only for model-not-found responses. Invalid requests and configuration are not retried.
 
-Repository analysis, Q&A and AI test generation currently use synchronous API handlers; staging and production deployment use the existing FastAPI background task path with database-persisted progress. The frontend polls serially every three seconds and stops after 30 minutes with an explicit message rather than silently loading forever. The local staging helper similarly has a configurable timeout. Cancellation remains cooperative at supported build/rollout checkpoints; Kubernetes resource cleanup may continue after the request records cancellation.
+With the remote target (the default), repository analysis, repository Q&A, Docker builds, and Kubernetes deployment jobs are persisted and executed by the EC2 worker. FastAPI validates and queues work without waiting for long-running processing; worker progress and results are written back to PostgreSQL. Local-kind development retains the local execution path for staging and workflow analysis. The frontend polls serially and stops after 30 minutes with an explicit message rather than silently loading forever. Cancellation remains cooperative at supported build/rollout checkpoints; Kubernetes resource cleanup may continue after the request records cancellation.
 
 ## Common recovery
 

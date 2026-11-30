@@ -7,8 +7,6 @@ from app.services.repository_ai import (
     explain_failure,
     generate_deployment_recommendation,
     get_active_ai_provider,
-    _python_test_file,
-    run_ai_generated_tests,
     search_repository,
 )
 from app.services.dependency_sanitizer import sanitize_requirements_file
@@ -81,20 +79,6 @@ def test_recommendation_and_evaluation(tmp_path: Path, monkeypatch):
     assert 0 <= report.correct <= report.questions
 
 
-def test_ai_tests_skip_for_unsupported_framework(tmp_path: Path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    monkeypatch.setattr("app.services.repository_ai.settings.workspace_dir", str(workspace))
-
-    repo = _sample_repo(tmp_path)
-    build_repository_index(repo, project_id=13, repository_url="https://github.com/acme/demo")
-    result = run_ai_generated_tests(
-        13,
-        "https://github.com/acme/demo",
-        {"framework": "React", "repository_url": "https://github.com/acme/demo"},
-    )
-    assert result.status == "skipped"
-
-
 def test_failure_explanation_uses_evidence():
     result = explain_failure("Smoke test failed", ["port-forward exited early", "connection refused"])
     assert "port" in result["suggested_fix"].lower()
@@ -116,7 +100,7 @@ def test_failure_explanation_distinguishes_docker_platform_outage():
 
 def test_failure_explanation_for_invalid_dependency():
     result = explain_failure(
-        "Dependency install failed before AI tests",
+        "Dependency install failed before application startup",
         ["ERROR: Could not find a version that satisfies the requirement install==1.3.5"],
     )
     assert "dependency installation failed" in result["likely_cause"].lower()
@@ -130,14 +114,6 @@ def test_failure_explanation_identifies_repository_build_failure():
     assert result["repository_status"] == "incompatible_or_faulty"
 
 
-def test_fastapi_generated_test_file_uses_fixture():
-    code = _python_test_file("FastAPI", "app.main", "app", ["/", "/health"])
-    assert "sys.path.insert" in code
-    assert "@pytest.fixture" in code
-    assert "def client()" in code
-    assert "def test_1_route(client)" in code
-
-
 def test_sanitize_requirements_file_removes_suspicious_install(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -148,17 +124,6 @@ def test_sanitize_requirements_file_removes_suspicious_install(tmp_path: Path):
 
     assert removed == ["install==1.3.5"]
     assert "install==1.3.5" not in req.read_text(encoding="utf-8")
-
-
-def test_test_inferences_generated_for_fastapi():
-    from app.services.repository_ai import _generate_test_inferences
-    inferences = _generate_test_inferences("FastAPI", ["/", "/health", "/items/{id}"])
-    targets = [inf.target for inf in inferences]
-    assert "/" in targets
-    assert "/openapi.json" in targets
-    assert "/docs" in targets
-    assert any("OpenAPI" in inf.name for inf in inferences)
-    assert any("Kubernetes" in inf.inference for inf in inferences)
 
 
 def test_get_active_ai_provider_selection(monkeypatch):

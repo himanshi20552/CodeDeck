@@ -38,6 +38,7 @@ from app.services.deployment_contract import build_deployment_contract
 from app.services.pipeline import upsert_step
 from app.services.observability import measured
 from app.services.repository_ai import build_repository_index, evaluate_repository_index, generate_deployment_recommendation
+from app.services.repository_intelligence import analyze_impact, build_repository_intelligence
 
 logger = logging.getLogger("deploymind")
 _worker_persistence_sink: ContextVar[object | None] = ContextVar("worker_persistence_sink", default=None)
@@ -221,6 +222,12 @@ def repository_intelligence_node(state: DeployMindState) -> DeployMindState:
     errors = list(state.get("errors") or [])
     _mark_step(project_id, "Repository Intelligence", "running")
     try:
+        static_results = build_repository_intelligence(repo_path)
+        static_results["impact_analysis"] = analyze_impact(
+            (analysis.get("repository_snapshot") or {}), static_results.get("architecture") or {}
+        )
+        analysis["repository_intelligence"] = static_results
+        _save_analysis(project_id, analysis)
         metadata = build_repository_index(repo_path, project_id, state.get("repository_url") or "")
         analysis["repository_index"] = metadata.model_dump()
         recommendation = generate_deployment_recommendation(project_id, analysis)
@@ -228,8 +235,10 @@ def repository_intelligence_node(state: DeployMindState) -> DeployMindState:
         evaluation = evaluate_repository_index(project_id, analysis)
         analysis["evaluation_result"] = evaluation.model_dump()
         _save_analysis(project_id, analysis)
+        vulnerability_state = static_results.get("vulnerability_analysis", {}).get("status", "unknown")
+        vulnerability_count = static_results.get("vulnerability_analysis", {}).get("vulnerability_count", 0)
         _mark_step(project_id, "Repository Intelligence", "completed",
-                   result=f"Indexed {metadata.file_count} files into {metadata.chunk_count} chunks on the EC2 worker")
+                   result=f"Indexed {metadata.file_count} files; recorded {len(static_results.get('quality_findings', []))} source-based quality findings; vulnerability check {vulnerability_state} ({vulnerability_count} advisories)")
         return {**state, "analysis": analysis, "errors": errors, "status": "repository_intelligence_done"}
     except Exception as exc:
         logger.exception("repository intelligence worker stage failed")

@@ -155,15 +155,20 @@ CMD ["node", "{start}"]
 
 def _java_dockerfile(port: int, package_manager: str, framework: str) -> str:
     if package_manager == "gradle":
-        build_command = "if [ -f gradlew ]; then chmod +x gradlew && ./gradlew bootJar -x test; else gradle bootJar -x test; fi"
+        # Some repositories commit the launcher but omit its wrapper files.
+        # In that case Gradle is already available in the builder image, so use
+        # it directly instead of failing before compilation starts.
+        build_command = "if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.properties ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then chmod +x gradlew && ./gradlew --no-daemon bootJar -x test; else gradle --no-daemon bootJar -x test; fi"
         jar_path = "build/libs"
         builder = "gradle:8.12-jdk21"
     else:
-        build_command = "if [ -f mvnw ]; then chmod +x mvnw && ./mvnw -DskipTests package; else mvn -DskipTests package; fi"
+        # A checked-in mvnw without .mvn/wrapper is not a usable wrapper.
+        # The Maven builder image includes Maven, so fall back to it.
+        build_command = "if [ -f mvnw ] && [ -f .mvn/wrapper/maven-wrapper.properties ] && [ -f .mvn/wrapper/maven-wrapper.jar ]; then chmod +x mvnw && ./mvnw -B -DskipTests package; else mvn -B -DskipTests package; fi"
         jar_path = "target"
         builder = "maven:3.9-eclipse-temurin-21"
     if framework != "Spring Boot" and package_manager == "gradle":
-        build_command = "if [ -f gradlew ]; then chmod +x gradlew && ./gradlew build -x test; else gradle build -x test; fi"
+        build_command = "if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.properties ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then chmod +x gradlew && ./gradlew --no-daemon build -x test; else gradle --no-daemon build -x test; fi"
     return f"""FROM {builder} AS build
 
 WORKDIR /workspace

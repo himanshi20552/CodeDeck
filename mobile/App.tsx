@@ -12,7 +12,7 @@ import MonitoringScreen from "./src/screens/MonitoringScreen";
 import NotificationsScreen from "./src/screens/NotificationsScreen";
 import SettingsScreen from "./src/screens/SettingsScreen";
 import { colors } from "./src/theme";
-import { Approval, Project } from "./src/types";
+import { Approval, NotificationItem, Project } from "./src/types";
 
 type Tab = "dashboard" | "projects" | "approvals" | "monitoring" | "activity" | "settings";
 type ViewState = { kind: "tab"; tab: Tab } | { kind: "project"; project: Project } | { kind: "review"; approvalId: number };
@@ -30,7 +30,9 @@ export default function App() {
   const [pendingApprovals, setPendingApprovals] = useState<Approval[]>([]);
   const [approvalMode, setApprovalMode] = useState<"demo" | "token" | undefined>();
   const [approvalPollError, setApprovalPollError] = useState<string | null>(null);
+  const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
   const knownApprovalIds = useRef<number[] | null>(null);
+  const knownNotificationIds = useRef<number[] | null>(null);
   const polling = useRef(false);
   const portfolio = useRemote(api.projects);
   const isTab = view.kind === "tab";
@@ -63,6 +65,20 @@ export default function App() {
             { text: "Review", onPress: () => setView({ kind: "review", approvalId: latest.id }) },
           ]);
         }
+        try {
+          const inbox = await api.notifications();
+          if (!active) return;
+          const previous = knownNotificationIds.current;
+          const newlyCreated = previous === null ? [] : inbox.items.filter(item => !previous.includes(item.id) && item.type !== "approval_requested");
+          knownNotificationIds.current = inbox.items.map(item => item.id);
+          setRecentNotifications(inbox.items);
+          if (newlyCreated.length) {
+            const item = newlyCreated[0];
+            Alert.alert(item.title, item.message, [{ text: "Later", style: "cancel" }, { text: "Open activity", onPress: () => navigate("activity") }]);
+          }
+        } catch {
+          // The activity screen reports the actual notification API error.
+        }
       } catch (error) {
         // The inbox shows the backend's real auth/network error. Avoid repeated popups here.
         if (active) setApprovalPollError(error instanceof Error ? error.message : "Approval inbox unavailable.");
@@ -91,13 +107,13 @@ export default function App() {
         {view.kind === "tab" && view.tab === "projects" ? <ProjectsScreen onProject={(project) => openProject(project, "projects")} /> : null}
         {view.kind === "tab" && view.tab === "approvals" ? <ApprovalInboxScreen onReview={(id) => setView({ kind: "review", approvalId: id })} /> : null}
         {view.kind === "tab" && view.tab === "monitoring" ? <MonitoringScreen projects={portfolio.data || []} /> : null}
-        {view.kind === "tab" && view.tab === "activity" ? <NotificationsScreen /> : null}
+        {view.kind === "tab" && view.tab === "activity" ? <NotificationsScreen onApproval={(id) => setView({ kind: "review", approvalId: id })} /> : null}
         {view.kind === "tab" && view.tab === "settings" ? <SettingsScreen /> : null}
         {view.kind === "project" ? <ProjectDetailsScreen project={view.project} /> : null}
         {view.kind === "review" ? <ReleaseReviewScreen approvalId={view.approvalId} /> : null}
       </View>
       {isTab ? <View style={styles.tabBar}>{tabs.map((tab) => <Pressable key={tab.id} accessibilityRole="tab" accessibilityState={{ selected: activeTab === tab.id }} onPress={() => navigate(tab.id)} style={styles.tab}>
-        <Text style={[styles.tabGlyph, activeTab === tab.id && styles.tabSelected]}>{tab.glyph}</Text><Text style={[styles.tabLabel, activeTab === tab.id && styles.tabSelected]}>{tab.title}</Text>
+        <Text style={[styles.tabGlyph, activeTab === tab.id && styles.tabSelected]}>{tab.glyph}</Text><Text style={[styles.tabLabel, activeTab === tab.id && styles.tabSelected]}>{tab.title}{tab.id === "activity" && recentNotifications.some(item => !item.read_at) ? ` · ${recentNotifications.filter(item => !item.read_at).length}` : ""}</Text>
       </Pressable>)}</View> : null}
     </View>
   </SafeAreaView>;

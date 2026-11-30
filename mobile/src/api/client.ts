@@ -56,4 +56,7 @@ export const api = {
     }, Boolean(session?.accessToken), session || undefined);
   },
   monitoring: (projectId?: number) => request<import("../types").Monitoring>(`/api/monitoring${projectId ? `?project_id=${projectId}` : ""}`),
+  notifications: () => request<{ items: import("../types").NotificationItem[]; unread_count: number }>("/api/notifications?limit=100"),
+  readNotification: (notificationId: number) => request<import("../types").NotificationItem>(`/api/notifications/${notificationId}/read`, { method: "POST" }),
+  readAllNotifications: () => request<{ marked_read: number }>("/api/notifications/read-all", { method: "POST" }),
 };

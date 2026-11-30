@@ -101,3 +101,9 @@ export type Monitoring = {
   deployment_events: Record<string, any>[];
   file_activity: Record<string, any>[];
 };
+
+export type NotificationItem = {
+  id: number; type: string; severity: string; title: string; message: string;
+  project_id: number | null; deployment_id: number | null; approval_id: number | null;
+  created_at: string | null; read_at: string | null;
+};

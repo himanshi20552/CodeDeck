@@ -1,7 +1,7 @@
 """Persistent release approval state and immutable transition audit helpers."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
@@ -10,21 +10,53 @@ from app.db.models import Analysis, Deployment, PipelineStep, Project, ReleaseAp
 
 RELEASE_STATES = {
     "Draft", "Staging", "Verification Pending", "Awaiting Approval", "Approved", "Rejected",
-    "Production Deploying", "Production Healthy", "Failed", "Rolled Back",
+    "Production Deploying", "Production Healthy", "Failed", "Rolled Back", "Expired", "Cancelled", "Superseded",
 }
 ALLOWED_TRANSITIONS = {
-    "Draft": {"Staging", "Failed"},
+    "Draft": {"Staging", "Failed", "Cancelled", "Superseded"},
     "Staging": {"Verification Pending", "Failed"},
     "Verification Pending": {"Awaiting Approval", "Failed"},
-    "Awaiting Approval": {"Approved", "Rejected", "Failed"},
-    "Approved": {"Production Deploying", "Failed"},
+    "Awaiting Approval": {"Approved", "Rejected", "Failed", "Expired", "Cancelled", "Superseded"},
+    "Approved": {"Production Deploying", "Failed", "Cancelled", "Superseded"},
     "Production Deploying": {"Production Healthy", "Failed"},
     "Production Healthy": {"Rolled Back", "Failed"},
 }
+APPROVAL_TTL = timedelta(days=7)
 
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def expire_pending_approvals(db: Session, *, now: datetime | None = None) -> int:
+    """Expire requests that have remained undecided for seven days."""
+    now = now or now_utc()
+    changed = 0
+    rows = db.query(ReleaseApproval).filter(ReleaseApproval.status == "Awaiting Approval").all()
+    for approval in rows:
+        requested = approval.requested_at
+        if requested is None:
+            continue
+        if requested.tzinfo is None:
+            requested = requested.replace(tzinfo=timezone.utc)
+        if requested + APPROVAL_TTL <= now:
+            transition_release(db, approval, "Expired", event_type="approval_expired",
+                               comments="No decision was recorded within seven days.",
+                               details={"expires_at": (requested + APPROVAL_TTL).isoformat()}, occurred_at=now)
+            create_expiration_notification(db, approval)
+            changed += 1
+    return changed
+
+
+def create_expiration_notification(db: Session, approval: ReleaseApproval) -> None:
+    from app.db.models import Project
+    from app.services.notifications import create_notification
+    project = db.get(Project, approval.project_id)
+    create_notification(db, event_key=f"approval:{approval.id}:expired", notification_type="approval_expired",
+                        title="Release approval expired",
+                        message=f"Approval for {project.repository_name if project else 'this project'} expired without a decision.",
+                        severity="warning", project_id=approval.project_id,
+                        deployment_id=approval.staging_deployment_id, approval_id=approval.id)
 
 
 def record_event(db: Session, approval: ReleaseApproval, *, event_type: str, from_status: str | None,
@@ -158,6 +190,14 @@ def decide_release(db: Session, approval_id: int, *, decision: str, approver_ide
     approval = db.query(ReleaseApproval).filter(ReleaseApproval.id == approval_id).with_for_update().first()
     if approval is None:
         raise LookupError("Approval request not found")
+    if approval.status == "Awaiting Approval" and approval.requested_at:
+        requested = approval.requested_at.replace(tzinfo=timezone.utc) if approval.requested_at.tzinfo is None else approval.requested_at
+        if requested + APPROVAL_TTL <= now_utc():
+            transition_release(db, approval, "Expired", event_type="approval_expired",
+                               comments="No decision was recorded within seven days.",
+                               details={"expires_at": (requested + APPROVAL_TTL).isoformat()})
+            create_expiration_notification(db, approval)
+            raise ValueError("This approval request expired after seven days and cannot be decided")
     if approval.status != "Awaiting Approval" or approval.decision is not None:
         raise ValueError(f"Decision is already completed or release is in state {approval.status}")
     if decision == "rejected" and not (comments and comments.strip()):
@@ -180,12 +220,8 @@ def decide_release(db: Session, approval_id: int, *, decision: str, approver_ide
     to_status = "Approved" if decision == "approved" else "Rejected"
     transition_release(db, approval, to_status, event_type=f"approval_{decision}", actor_identity=approver_identity,
                        comments=recorded_comments, details={"identity_verified": False, "demo_mode": demo_mode, "smoke_test": smoke}, occurred_at=timestamp)
-    # A development demonstration records the manager decision, but never queues a
-    # production rollout. Demo identity is deliberately unverified.
-    if decision == "approved" and not demo_mode:
-        transition_release(db, approval, "Production Deploying", event_type="production_deployment_queued",
-                           actor_identity=approver_identity, comments="Production rollout queued after approval.",
-                           details={"staging_deployment_id": staging.id})
+    # Approval records the decision. A separate, deliberate promotion action
+    # starts production so the release can be reviewed before rollout begins.
     return approval
 
 
@@ -214,6 +250,7 @@ def build_release_summary(db: Session, project: Project, staging: Deployment) ->
     analysis = db.query(Analysis).filter(Analysis.project_id == project.id).first()
     snapshot = payload.get("repository_snapshot") if isinstance(payload.get("repository_snapshot"), dict) else {}
     details = staging.details if isinstance(staging.details, dict) else {}
+    staging_result = details.get("result") if isinstance(details.get("result"), dict) else {}
     passed, _, smoke = staging_verification(db, staging)
     test_result = payload.get("test_result") if isinstance(payload.get("test_result"), dict) else None
     security = payload.get("security_result") if isinstance(payload.get("security_result"), dict) else None
@@ -231,8 +268,11 @@ def build_release_summary(db: Session, project: Project, staging: Deployment) ->
         risk_indicators.append("Historical Git comparison is unavailable; only the captured repository snapshot is available")
     return {
         "project": {"id": project.id, "name": project.repository_name, "repository_url": project.repository_url},
-        "release": {"version": staging.version or snapshot.get("commit_id"), "branch": snapshot.get("branch"),
-                    "commit_id": snapshot.get("commit_id"), "commit_message": snapshot.get("commit_message")},
+        "release": {"version": staging_result.get("commit_id") or staging.version or snapshot.get("commit_id"),
+                    "branch": staging_result.get("branch") or snapshot.get("branch"),
+                    "commit_id": staging_result.get("commit_id") or snapshot.get("commit_id"),
+                    "commit_message": staging_result.get("commit_message") or snapshot.get("commit_message"),
+                    "staging_image": details.get("image") or staging_result.get("image")},
         "what_changed": {"summary": snapshot.get("change_summary") or "No repository change summary was recorded.",
                          "comparison_available": bool(snapshot.get("comparison_available")),
                          "added": snapshot.get("added", []), "modified": snapshot.get("modified", []),

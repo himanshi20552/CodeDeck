@@ -25,7 +25,7 @@ from app.services.docker import (
     requires_prebuilt_java_artifact,
     requires_staging_dockerfile_replacement,
 )
-from app.services.github import cleanup_repository, clone_repository
+from app.services.github import cleanup_repository, clone_repository, repository_snapshot_metadata
 from app.services.deployment_control import DeploymentCancelled
 
 logger = logging.getLogger("deploymind")
@@ -250,6 +250,15 @@ def _collect_runtime_env(
             "SPRING_DATASOURCE_URL": f"jdbc:mysql://{service}:3306/app?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true",
             "SPRING_DATASOURCE_USERNAME": "deploymind",
             "SPRING_DATASOURCE_PASSWORD": "deploymind",
+            # A number of Spring projects use a custom Hibernate
+            # LocalSessionFactoryBean with @Value("${db.url}") instead of
+            # Spring's datasource auto-configuration. Spring maps these
+            # environment variables to db.* properties, overriding stale
+            # localhost/root defaults from application.properties.
+            "DB_DRIVER": "com.mysql.cj.jdbc.Driver",
+            "DB_URL": f"jdbc:mysql://{service}:3306/app?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true",
+            "DB_USERNAME": "deploymind",
+            "DB_PASSWORD": "deploymind",
         })
     elif database == "mongodb":
         service = f"{app_name}-db"
@@ -357,7 +366,8 @@ def _collect_runtime_env(
     return merged
 
 
-def _prepare_deployment_source(project_id: int, repository_url: str, dest: Path) -> Path:
+def _prepare_deployment_source(project_id: int, repository_url: str, dest: Path,
+                               snapshot: dict | None = None) -> Path:
     cleanup_repository(dest)
     cached_src = Path(settings.workspace_dir) / f"project_{project_id}"
     if cached_src.is_dir():
@@ -370,6 +380,8 @@ def _prepare_deployment_source(project_id: int, repository_url: str, dest: Path)
             clone_repository(repository_url, dest)
     else:
         clone_repository(repository_url, dest)
+    if snapshot is not None:
+        snapshot.update(repository_snapshot_metadata(dest))
     # Never let Git credential metadata enter a Docker build context.
     for root, directories, files in os.walk(dest):
         if ".git" in directories:
@@ -385,6 +397,9 @@ class StagingDeployResult(BaseModel):
     environment: str = "staging"
     version: str = "blue"
     image: str = ""
+    commit_id: str | None = None
+    branch: str | None = None
+    commit_message: str | None = None
     namespace: str = ""
     app_name: str = ""
     application_port: int = 0
@@ -642,6 +657,24 @@ EXPOSE {port}
     )
 
 
+def _refresh_managed_staging_database(manifests: dict[str, str], app_name: str, database: str | None) -> None:
+    """Refresh CodeDeck-owned DB manifests so current health checks take effect.
+
+    Generated files persist across analyses. Refresh only manifests carrying
+    CodeDeck's ownership marker; repositories' custom database manifests stay
+    under the repository owner's control.
+    """
+    if not database:
+        return
+    existing = manifests.get("database.yaml") or ""
+    owned = not existing or "managed-by: deploymind" in existing or "managed-by: codedeck" in existing
+    if not owned:
+        return
+    manifest = generate_database_manifest(app_name, database)
+    if manifest:
+        manifests["database.yaml"] = manifest
+
+
 def _adjust_python_base_image(dockerfile_content: str, app_dir: Path) -> str:
     python_base = choose_python_base_image(app_dir)
     if python_base == "python:3.11-slim":
@@ -687,7 +720,8 @@ def deploy_staging(
 
     try:
         report("Preparing repository source")
-        _prepare_deployment_source(project_id, repository_url, dest)
+        source_snapshot: dict = {}
+        _prepare_deployment_source(project_id, repository_url, dest, source_snapshot)
         app_dir = dest / analysis.get("source_subdir", "") if analysis.get("source_subdir") else dest
         if not app_dir.is_dir():
             app_dir = dest
@@ -815,10 +849,7 @@ spec:
                 port:
                   number: 80
 """
-        if database and "database.yaml" not in patched:
-            database_manifest = generate_database_manifest(app_name, database)
-            if database_manifest:
-                patched["database.yaml"] = database_manifest
+        _refresh_managed_staging_database(patched, app_name, database)
         for dependency in staging_dependencies:
             filename = f"dependency-{dependency}.yaml"
             if filename not in patched:
@@ -895,6 +926,9 @@ spec:
         return StagingDeployResult(
             status="healthy",
             image=image,
+            commit_id=source_snapshot.get("commit_id"),
+            branch=source_snapshot.get("branch"),
+            commit_message=source_snapshot.get("commit_message"),
             namespace=namespace,
             app_name=app_name,
             application_port=port,
@@ -916,6 +950,7 @@ class ProductionDeployResult(BaseModel):
     environment: str = "production"
     version: str = "green"
     image: str = ""
+    commit_id: str | None = None
     namespace: str = ""
     app_name: str = ""
     rollout: str = ""
@@ -931,11 +966,13 @@ def deploy_green(
     analysis: dict,
     dockerfile: str,
     k8s_files: dict[str, str],
+    staging_image: str | None = None,
+    staging_commit_id: str | None = None,
 ) -> ProductionDeployResult:
     app_name = sanitize_name(repository_name or analysis.get("repository_name") or "app")
     namespace = settings.k8s_namespace
     cluster = settings.kind_cluster_name
-    image = f"deploymind/{app_name}:green"
+    image = staging_image or f"deploymind/{app_name}:green"
     dest = Path(settings.workspace_dir) / f"project_{project_id}_prod_deploy"
 
     logger.info("deployment started: green production %s", app_name)
@@ -948,7 +985,10 @@ def deploy_green(
         )
 
     try:
-        _prepare_deployment_source(project_id, repository_url, dest)
+        source_snapshot: dict = {}
+        _prepare_deployment_source(project_id, repository_url, dest, source_snapshot)
+        if staging_image and staging_commit_id and source_snapshot.get("commit_id") != staging_commit_id:
+            raise RuntimeError("Repository HEAD changed since staging; request a fresh staging release before production promotion")
         app_dir = dest / analysis.get("source_subdir", "") if analysis.get("source_subdir") else dest
         if not app_dir.is_dir():
             app_dir = dest
@@ -995,8 +1035,13 @@ def deploy_green(
                 analysis.get("source_subdir"),
             )
 
-        docker_svc.build_image(context_dir, dockerfile_path, image, timeout=1800)
-        docker_svc.kind_load_image(image, cluster=cluster)
+        if staging_image:
+            if not staging_image.startswith(f"deploymind/{app_name}:"):
+                raise RuntimeError("Approved staging image does not match the selected application")
+            logger.info("Promoting the exact staging image %s without rebuilding", staging_image)
+        else:
+            docker_svc.build_image(context_dir, dockerfile_path, image, timeout=1800)
+            docker_svc.kind_load_image(image, cluster=cluster)
 
         local_files = {
             k: v
@@ -1056,6 +1101,7 @@ def deploy_green(
         return ProductionDeployResult(
             status="awaiting_approval",
             image=image,
+            commit_id=staging_commit_id or source_snapshot.get("commit_id"),
             namespace=namespace,
             app_name=app_name,
             rollout=rollout,

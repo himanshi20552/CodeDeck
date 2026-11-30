@@ -22,6 +22,12 @@ logger = logging.getLogger("deploymind")
 
 def _run(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    # kubectl 1.33+ otherwise tries to read ~/.kube/kuberc, which is commonly
+    # not readable by the container service account and adds misleading errors
+    # to every command. CodeDeck does not rely on kuberc preferences.
+    # Do not inherit a service-level value that re-enables kuberc or points it
+    # at a user-only preferences file. CodeDeck has no kuberc configuration.
+    env["KUBERC"] = "off"
     if settings.kubeconfig:
         env["KUBECONFIG"] = settings.kubeconfig
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
@@ -98,11 +104,29 @@ def cluster_reachable() -> bool:
 
 
 def ensure_namespace(namespace: str) -> None:
-    proc = _run(["kubectl", "get", "ns", namespace], timeout=30)
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", namespace):
+        raise ValueError("Invalid Kubernetes namespace name")
+    proc = _run(["kubectl", "get", "namespace", namespace, "-o", "jsonpath={.status.phase}"], timeout=30)
     if proc.returncode != 0:
+        error = (proc.stderr or proc.stdout or "").strip()
+        # Do not turn an RBAC, credential, or API outage into a misleading
+        # create attempt. Only a Kubernetes NotFound result is recoverable.
+        if "notfound" not in error.replace(" ", "").lower() and "not found" not in error.lower():
+            raise RuntimeError(f"Could not inspect staging namespace {namespace}: {error or 'kubectl failed'}")
         create = _run(["kubectl", "create", "namespace", namespace], timeout=30)
-        if create.returncode != 0:
-            raise RuntimeError(f"Failed to create namespace: {create.stderr or create.stdout}")
+        if create.returncode != 0 and "alreadyexists" not in (create.stderr or "").replace(" ", "").lower():
+            raise RuntimeError(f"Failed to create namespace {namespace}: {create.stderr or create.stdout}")
+        proc = _run(["kubectl", "get", "namespace", namespace, "-o", "jsonpath={.status.phase}"], timeout=30)
+    phase = (proc.stdout or "").strip()
+    deadline = time.monotonic() + 30
+    while phase and phase != "Active" and time.monotonic() < deadline:
+        time.sleep(0.5)
+        proc = _run(["kubectl", "get", "namespace", namespace, "-o", "jsonpath={.status.phase}"], timeout=10)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Could not wait for staging namespace {namespace}: {proc.stderr or proc.stdout}")
+        phase = (proc.stdout or "").strip()
+    if phase and phase != "Active":
+        raise RuntimeError(f"Staging namespace {namespace} did not become active within 30 seconds (phase: {phase})")
     if deployment_target() in {"remote", "k3s"}:
         quota = f"""apiVersion: v1
 kind: ResourceQuota
@@ -147,7 +171,7 @@ spec:
             Path(quota_file).unlink(missing_ok=True)
 
 
-def _validate_remote_manifests(files: dict[str, str]) -> None:
+def _validate_remote_manifests(files: dict[str, str], namespace: str | None = None) -> dict[str, str]:
     """Reject cluster-wide and host escape primitives in untrusted manifests."""
     import yaml
 
@@ -178,7 +202,9 @@ def _validate_remote_manifests(files: dict[str, str]) -> None:
             for child in value:
                 walk(child)
 
+    normalized: dict[str, str] = {}
     for filename, content in files.items():
+        documents = []
         for document in yaml.safe_load_all(content):
             if not document:
                 continue
@@ -192,11 +218,20 @@ def _validate_remote_manifests(files: dict[str, str]) -> None:
             if kind == "RoleBinding" and document.get("roleRef", {}).get("kind") != "Role":
                 raise ValueError("Remote deployment rejected RoleBinding to a cluster-wide role")
             walk(document)
+            if namespace:
+                # Manifests from public repositories commonly hard-code
+                # `default` or a local namespace. The worker owns an isolated
+                # namespace for this deployment, so pin every namespaced object
+                # to that namespace before applying it.
+                document.setdefault("metadata", {})["namespace"] = namespace
+            documents.append(document)
+        normalized[filename] = yaml.safe_dump_all(documents, sort_keys=False)
+    return normalized
 
 
 def apply_manifests(files: dict[str, str], namespace: str) -> None:
     if deployment_target() in {"remote", "k3s"}:
-        _validate_remote_manifests(files)
+        files = _validate_remote_manifests(files, namespace)
     for name in files:
         if Path(name).name != name or "\\" in name or not name.lower().endswith((".yaml", ".yml")):
             raise ValueError(f"Invalid Kubernetes manifest filename: {name}")
@@ -255,11 +290,17 @@ def wait_rollout(
                 # Collect logs for actionable error
                 log_proc = _run(["kubectl", "logs", "-n", namespace, pod_name, "--tail=60"], timeout=20)
                 prev_log_proc = _run(["kubectl", "logs", "-n", namespace, pod_name, "--previous", "--tail=40"], timeout=20)
-                logs = (log_proc.stdout or log_proc.stderr or "").strip()
-                prev_logs = (prev_log_proc.stdout or prev_log_proc.stderr or "").strip()
-                detail = f"Pod {pod_name} is in {crash_reason}.\nLogs:\n{logs}"
+                logs = (log_proc.stdout or "").strip()
+                prev_logs = (prev_log_proc.stdout or "").strip()
+                command_warnings = [value.strip() for value in (log_proc.stderr, prev_log_proc.stderr) if value and value.strip()]
+                detail = f"Pod {pod_name} is in {crash_reason}."
+                if logs:
+                    detail += f"\nContainer logs:\n{logs}"
                 if prev_logs:
                     detail += f"\n\nPrevious container logs:\n{prev_logs}"
+                if command_warnings:
+                    warning_text = "\n".join(command_warnings)
+                    detail += f"\n\nkubectl log retrieval warnings:\n{warning_text}"
                 raise RuntimeError(f"Rollout failed (early exit): {detail[-3000:]}")
 
         # Try the standard rollout status check
@@ -299,14 +340,46 @@ def wait_rollout(
         pods = (pod_proc.stdout or pod_proc.stderr or "").strip()
         pod_names = re.findall(r"^([^\s]+)", pods, flags=re.MULTILINE)
         logs = ""
+        # A Pending pod has no running container, so logs are not available.
+        # Capture Kubernetes events and PVC state to explain scheduling and
+        # storage failures instead of presenting kubectl's stderr as app logs.
         if len(pod_names) > 1:
-            log_proc = _run(["kubectl", "logs", "-n", namespace, pod_names[1], "--tail=80"], timeout=20)
-            logs = (log_proc.stdout or log_proc.stderr or "").strip()
+            for pod_name in pod_names[1:4]:
+                log_proc = _run(["kubectl", "logs", "-n", namespace, pod_name, "--tail=60"], timeout=20)
+                pod_logs = (log_proc.stdout or "").strip()
+                if pod_logs:
+                    logs += f"\n{pod_name}:\n{pod_logs}"
+        event_proc = _run(
+            ["kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp", "-o", "wide"],
+            timeout=20,
+        )
+        events = (event_proc.stdout or "").strip()
+        pvc_proc = _run(["kubectl", "get", "pvc", "-n", namespace, "-o", "wide"], timeout=20)
+        pvcs = (pvc_proc.stdout or "").strip()
         detail = f"Rollout failed: {out[-1600:]}"
         if pods:
             detail += f"\nPods:\n{pods[-1200:]}"
+        pod_events = []
+        for pod_name in pod_names[1:3]:
+            event_result = _run(
+                ["kubectl", "get", "events", "-n", namespace, "--field-selector", f"involvedObject.name={pod_name}",
+                 "--sort-by=.lastTimestamp", "-o", "wide"],
+                timeout=20,
+            )
+            diagnostic = (event_result.stdout or event_result.stderr or "").strip()
+            if diagnostic and len(diagnostic.splitlines()) > 1:
+                pod_events.append(f"Events for {pod_name}:\n{diagnostic[-1400:]}")
+        if pod_events:
+            events_text = "\n".join(pod_events)[-2800:]
+            detail += f"\nPod scheduling events:\n{events_text}"
+        if events:
+            detail += f"\nRecent namespace events:\n{events[-2500:]}"
+        if pvcs and len(pvcs.splitlines()) > 1:
+            detail += f"\nPersistent volume claims:\n{pvcs[-1200:]}"
         if logs:
-            detail += f"\nContainer logs:\n{logs[-1800:]}"
+            detail += f"\nRunning container logs:\n{logs[-1800:]}"
+        elif any("Pending" in line for line in pods.splitlines()):
+            detail += "\nContainer logs are unavailable because the pod is still Pending; inspect the events and volume claim status above."
         raise RuntimeError(detail)
     logger.info("rollout complete for %s", deployment)
     return out.strip() or "rollout complete"
@@ -579,7 +652,7 @@ class PortForwardManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env={**os.environ, **({"KUBECONFIG": settings.kubeconfig} if settings.kubeconfig else {})},
+            env={**os.environ, "KUBERC": "off", **({"KUBECONFIG": settings.kubeconfig} if settings.kubeconfig else {})},
         )
         deadline = time.time() + 2.0
         while time.time() < deadline:
@@ -599,6 +672,16 @@ class PortForwardManager:
 port_forward_manager = PortForwardManager()
 
 @measured("smoke_test")
+def _smoke_status_is_healthy(status_code: int) -> bool:
+    """Treat reachable application routes as healthy, but don't accept a 404.
+
+    Several frameworks do not expose the API paths tried by the generic smoke
+    check. We keep trying those paths after a 404 and require a successful,
+    redirected, or authentication-protected route before calling it healthy.
+    """
+    return 200 <= status_code < 400 or status_code in {401, 403}
+
+
 def smoke_test(
     service: str,
     namespace: str,
@@ -624,7 +707,7 @@ def smoke_test(
         text=True,
         encoding="utf-8",
         errors="replace",
-        env={**os.environ, **({"KUBECONFIG": settings.kubeconfig} if settings.kubeconfig else {})},
+        env={**os.environ, "KUBERC": "off", **({"KUBECONFIG": settings.kubeconfig} if settings.kubeconfig else {})},
         start_new_session=(os.name != "nt"),
     )
     try:
@@ -646,8 +729,12 @@ def smoke_test(
             for path in paths:
                 url = f"http://127.0.0.1:{local_port}{path}"
                 try:
-                    res = httpx.get(url, timeout=3.0, follow_redirects=True)
-                    if res.status_code < 500:
+                    # Preserve the original status: an auth redirect (for
+                    # example, a server-rendered app redirecting `/` to its
+                    # login page) is a valid responsive route, even if the
+                    # generic probe cannot follow that app-specific login URL.
+                    res = httpx.get(url, timeout=3.0, follow_redirects=False)
+                    if _smoke_status_is_healthy(res.status_code):
                         logger.info("smoke test passed: %s -> %s", url, res.status_code)
                         return {
                             "status": "passed",
@@ -655,7 +742,7 @@ def smoke_test(
                             "status_code": res.status_code,
                             "message": f"Smoke test passed ({path} -> {res.status_code})",
                         }
-                    last_error = f"{url} returned {res.status_code}"
+                    last_error = f"{url} returned HTTP {res.status_code}; no smoke endpoint has passed yet"
                 except Exception as exc:
                     last_error = str(exc)
         raise RuntimeError(last_error)

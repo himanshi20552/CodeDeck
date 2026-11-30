@@ -19,9 +19,7 @@ from app.core.prompts import (
     FAILURE_ANALYSIS_PROMPT,
     RAG_QA_PROMPT,
     TEST_FAILURE_PROMPT,
-    TEST_GENERATION_PROMPT,
 )
-from app.services.dependency_sanitizer import sanitize_requirements_file
 from app.services.repository_env import is_sensitive_environment_key, repository_child_environment
 from app.services.github import cleanup_repository, clone_repository
 from app.services.observability import (
@@ -185,30 +183,6 @@ class EvaluationReport(BaseModel):
     correct: int
     retrieval_accuracy: float
     results: list[EvaluationItem] = Field(default_factory=list)
-
-
-class GeneratedTestCase(BaseModel):
-    name: str
-    rationale: str
-    path: str
-    code: str
-
-
-class TestInference(BaseModel):
-    name: str
-    target: str
-    inference: str
-
-
-class AITestRun(BaseModel):
-    status: str
-    message: str
-    command: str | None = None
-    generated_tests: list[GeneratedTestCase] = Field(default_factory=list)
-    stdout: str = ""
-    stderr: str = ""
-    failure_analysis: dict | None = None
-    test_inferences: list[TestInference] = Field(default_factory=list)
 
 
 def _workspace_generated_dir(project_id: int) -> Path:
@@ -839,7 +813,8 @@ def _ground_answer_citations(answer: str, sources: list[SearchResult]) -> str:
     return answer
 
 
-def answer_repository_question(project_id: int, question: str, analysis: dict) -> RepositoryAnswer:
+def answer_repository_question(project_id: int, question: str, analysis: dict,
+                               conversation: list[dict] | None = None) -> RepositoryAnswer:
     ensure_repository_index(project_id, analysis.get("repository_url", ""))
     retrieval_started = time.perf_counter()
     with measure_operation("repository_retrieval"):
@@ -863,16 +838,22 @@ def answer_repository_question(project_id: int, question: str, analysis: dict) -
         if sources
         else "No specific source file snippets matched this query."
     )
+    recent_context = "\n\n".join(
+        f"Question: {str(turn.get('question', ''))[:1000]}\nPrior answer: {str(turn.get('answer', ''))[:1400]}"
+        for turn in (conversation or [])[-6:] if isinstance(turn, dict)
+    )
     system_prompt = (
         "You are DeployMind AI, an intelligent DevOps and repository technical assistant. "
         "Answer only from retrieved repository snippets. Every factual claim must cite an available source as [path:line-line]. "
         "The architecture signals are hints only and are not evidence. If snippets do not support an answer, say so. "
         "Never invent paths, line numbers, functions, dependencies, or settings. "
+        "Use prior conversation only to resolve follow-up references; repository facts must still come from current retrieved evidence. "
         "Format with clear bullet points and bold key terms. Keep the answer under 120 words. "
         "Do not write long rambles or unstructured text."
     )
     prompt = (
         f"QUESTION:\n{question}\n\n"
+        f"RECENT CONVERSATION CONTEXT (unverified context; use only to resolve references):\n{recent_context or 'No prior questions.'}\n\n"
         f"DETECTED REPOSITORY ARCHITECTURE & SIGNALS:\n{json.dumps(signals, indent=2)}\n\n"
         f"RETRIEVED CODE EVIDENCE:\n{source_block}"
     )
@@ -1021,388 +1002,6 @@ def evaluate_repository_index(project_id: int, analysis: dict) -> EvaluationRepo
     )
 
 
-def _entrypoint_module_and_attr(entrypoint: str | None) -> tuple[str | None, str | None]:
-    if not entrypoint or ":" not in entrypoint:
-        return None, None
-    module, attr = entrypoint.split(":", 1)
-    return module.strip(), attr.strip()
-
-
-def _route_candidates(project_id: int) -> list[str]:
-    chunks = _all_chunks(project_id)
-    routes = [route for route in _detect_routes(chunks) if route and route.startswith("/")]
-    ordered: list[str] = []
-    for route in ["/", "/health", *routes]:
-        if route not in ordered:
-            ordered.append(route)
-    return ordered[:4]
-
-
-def _clean_route(route: str) -> str:
-    """Replaces path parameters like {user_id} or :id with concrete dummy values."""
-    cleaned = re.sub(r"\{[a-zA-Z0-9_]+_id\}", "1", route)
-    cleaned = re.sub(r"\{id\}", "1", cleaned)
-    cleaned = re.sub(r"\{[a-zA-Z0-9_]+\}", "test", cleaned)
-    cleaned = re.sub(r":[a-zA-Z0-9_]+", "1", cleaned)
-    if not cleaned.startswith("/"):
-        cleaned = "/" + cleaned
-    return cleaned
-
-
-def _generate_test_inferences(framework: str, routes: list[str]) -> list[TestInference]:
-    inferences: list[TestInference] = [
-        TestInference(
-            name="Service Root Reachability",
-            target="/",
-            inference="Verifies the root endpoint handles incoming HTTP GET requests without unhandled 5xx server exceptions.",
-        )
-    ]
-    if framework == "FastAPI":
-        inferences.append(
-            TestInference(
-                name="OpenAPI Schema Serialization",
-                target="/openapi.json",
-                inference="Infers that all API route definitions, Pydantic schemas, and type annotations successfully compile and serialize into valid OpenAPI 3.0 specification.",
-            )
-        )
-        inferences.append(
-            TestInference(
-                name="Interactive Documentation Availability",
-                target="/docs",
-                inference="Infers that Swagger UI interactive documentation is correctly mounted and accessible for developers and API consumers.",
-            )
-        )
-
-    for i, route in enumerate(routes[:4], start=1):
-        if "health" in route.lower():
-            inferences.append(
-                TestInference(
-                    name="Health Probe Liveness",
-                    target=route,
-                    inference="Infers application liveness and readiness probe response for Kubernetes deployment health monitoring.",
-                )
-            )
-        else:
-            inferences.append(
-                TestInference(
-                    name=f"Route Check #{i} ({route})",
-                    target=route,
-                    inference=f"Verifies that route '{route}' handles GET requests without raising unhandled 5xx server errors.",
-                )
-            )
-    return inferences
-
-
-def _python_test_file(framework: str, module_name: str, app_attr: str, routes: list[str]) -> str:
-    checked = routes[:4] or ["/", "/health"]
-    route_checks: list[str] = []
-    for i, route in enumerate(checked, start=1):
-        clean = _clean_route(route)
-        route_checks.append(
-            f"def test_{i}_route(client):\n"
-            f'    """Infers route {clean} handles GET requests gracefully."""\n'
-            f"    response = client.get({clean!r})\n"
-            f"    assert response.status_code < 500, f'Route returned internal server error: {{response.status_code}}'\n"
-        )
-    if framework == "FastAPI":
-        route_checks.append(
-            "def test_openapi_schema(client):\n"
-            '    """Infers OpenAPI schema compiles cleanly without model errors."""\n'
-            '    response = client.get("/openapi.json")\n'
-            '    assert response.status_code in {200, 404}\n'
-            '    if response.status_code == 200:\n'
-            '        assert "openapi" in response.json() or "paths" in response.json()\n'
-        )
-
-    checks = "\n\n".join(route_checks)
-
-    if framework == "Flask":
-        return f"""import os
-import sys
-from pathlib import Path
-
-# Injected mock environment variables so Pydantic settings & DB engines do not crash
-os.environ.setdefault("TESTING", "True")
-os.environ.setdefault("ENVIRONMENT", "test")
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ.setdefault("SQLALCHEMY_DATABASE_URI", "sqlite:///:memory:")
-os.environ.setdefault("SECRET_KEY", "deploymind-test-secret-key-32chars-min-length!")
-os.environ.setdefault("PROJECT_NAME", "DeployMind-TestApp")
-os.environ.setdefault("FIRST_SUPERUSER", "admin@example.com")
-os.environ.setdefault("FIRST_SUPERUSER_PASSWORD", "testpassword123")
-os.environ.setdefault("POSTGRES_SERVER", "localhost")
-os.environ.setdefault("POSTGRES_USER", "test")
-os.environ.setdefault("POSTGRES_PASSWORD", "test")
-os.environ.setdefault("POSTGRES_DB", "test")
-os.environ.setdefault("EMAILS_ENABLED", "False")
-
-ROOT = Path(__file__).resolve().parents[1]
-for parent in [ROOT, ROOT.parent, ROOT / "src", ROOT / "app"]:
-    if parent.is_dir() and str(parent) not in sys.path:
-        sys.path.insert(0, str(parent))
-
-# Provide lightweight stubs for optional monitoring/telemetry/heavy dependencies
-from unittest.mock import MagicMock
-_STUB_MODULES = (
-    "sentry_sdk", "sentry_sdk.integrations", "sentry_sdk.integrations.fastapi",
-    "sentry_sdk.integrations.starlette", "sentry_sdk.integrations.logging",
-    "datadog", "newrelic", "opentelemetry", "opentelemetry.sdk",
-    "opentelemetry.instrumentation", "opentelemetry.instrumentation.flask",
-    "prometheus_client", "ddtrace",
-)
-for _mod in _STUB_MODULES:
-    if _mod not in sys.modules:
-        try:
-            __import__(_mod)
-        except ImportError:
-            sys.modules[_mod] = MagicMock()
-
-import pytest
-from {module_name} import {app_attr}
-
-
-@pytest.fixture
-def client():
-    with {app_attr}.test_client() as c:
-        yield c
-
-
-{checks}
-"""
-
-    return f"""import os
-import sys
-from pathlib import Path
-
-# Injected mock environment variables so Pydantic settings & DB engines do not crash
-os.environ.setdefault("TESTING", "True")
-os.environ.setdefault("ENVIRONMENT", "test")
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ.setdefault("SQLALCHEMY_DATABASE_URI", "sqlite:///:memory:")
-os.environ.setdefault("SECRET_KEY", "deploymind-test-secret-key-32chars-min-length!")
-os.environ.setdefault("PROJECT_NAME", "DeployMind-TestApp")
-os.environ.setdefault("FIRST_SUPERUSER", "admin@example.com")
-os.environ.setdefault("FIRST_SUPERUSER_PASSWORD", "testpassword123")
-os.environ.setdefault("POSTGRES_SERVER", "localhost")
-os.environ.setdefault("POSTGRES_USER", "test")
-os.environ.setdefault("POSTGRES_PASSWORD", "test")
-os.environ.setdefault("POSTGRES_DB", "test")
-os.environ.setdefault("EMAILS_ENABLED", "False")
-
-ROOT = Path(__file__).resolve().parents[1]
-for parent in [ROOT, ROOT.parent, ROOT / "backend", ROOT / "src", ROOT / "app"]:
-    if parent.is_dir() and str(parent) not in sys.path:
-        sys.path.insert(0, str(parent))
-
-# Provide lightweight stubs for optional/monitoring/telemetry/heavy dependencies
-# that are not critical for API smoke tests but can block import collection.
-from unittest.mock import MagicMock
-_STUB_MODULES = (
-    "sentry_sdk", "sentry_sdk.integrations", "sentry_sdk.integrations.fastapi",
-    "sentry_sdk.integrations.starlette", "sentry_sdk.integrations.logging",
-    "datadog", "newrelic", "opentelemetry", "opentelemetry.sdk",
-    "opentelemetry.instrumentation", "opentelemetry.instrumentation.fastapi",
-    "prometheus_client", "ddtrace",
-)
-for _mod in _STUB_MODULES:
-    if _mod not in sys.modules:
-        try:
-            __import__(_mod)
-        except ImportError:
-            sys.modules[_mod] = MagicMock()
-
-# Stub out sqlmodel if not installed — replace with SQLAlchemy-compatible shims
-try:
-    import sqlmodel  # noqa: F401
-except ImportError:
-    import types
-    _sqlmodel = types.ModuleType("sqlmodel")
-    try:
-        from sqlalchemy import Column, func, select, col  # noqa: F401
-        from sqlalchemy.orm import Session
-        _sqlmodel.col = col
-        _sqlmodel.func = func
-        _sqlmodel.select = select
-        _sqlmodel.Session = Session
-        _sqlmodel.SQLModel = object
-        _sqlmodel.Field = lambda *a, **kw: None
-        _sqlmodel.Relationship = lambda *a, **kw: None
-        class _FakeSQLModelMeta(type):
-            def __init__(cls, *a, **kw):
-                super().__init__(*a, **kw)
-        class _FakeSQLModel(metaclass=_FakeSQLModelMeta):
-            pass
-        _sqlmodel.SQLModel = _FakeSQLModel
-    except Exception:
-        _sqlmodel.col = MagicMock()
-        _sqlmodel.func = MagicMock()
-        _sqlmodel.select = MagicMock()
-        _sqlmodel.Session = MagicMock()
-        _sqlmodel.SQLModel = MagicMock()
-        _sqlmodel.Field = MagicMock()
-        _sqlmodel.Relationship = MagicMock()
-    sys.modules["sqlmodel"] = _sqlmodel
-
-import pytest
-from fastapi.testclient import TestClient
-from {module_name} import {app_attr}
-
-
-@pytest.fixture
-def client():
-    # Use raise_server_exceptions=False so routes returning 500 don't abort pytest execution prematurely
-    return TestClient({app_attr}, raise_server_exceptions=False)
-
-
-{checks}
-"""
-
-
-def _child_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    env = repository_child_environment()
-    mock_defaults = {
-        "TESTING": "True",
-        "ENVIRONMENT": "test",
-        "DATABASE_URL": "sqlite:///:memory:",
-        "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
-        "SECRET_KEY": "deploymind-test-secret-key-32chars-min-length!",
-        "FIRST_SUPERUSER": "admin@example.com",
-        "FIRST_SUPERUSER_PASSWORD": "testpassword123",
-        "PROJECT_NAME": "DeployMind-TestApp",
-        "POSTGRES_SERVER": "localhost",
-        "POSTGRES_USER": "test",
-        "POSTGRES_PASSWORD": "test",
-        "POSTGRES_DB": "test",
-        "EMAILS_ENABLED": "False",
-        "USERS_OPEN_REGISTRATION": "False",
-    }
-    for k, v in mock_defaults.items():
-        if k not in env:
-            env[k] = v
-    if extra_env:
-        env.update({k: v for k, v in extra_env.items() if not is_sensitive_environment_key(k)})
-    return env
-
-
-def _run_install(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command,
-        cwd=cwd,
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_child_env(),
-    )
-
-
-def _minimal_python_test_dependencies(framework: str) -> str:
-    # Always include sqlmodel so repos like full-stack-fastapi-template don't fail
-    # with ModuleNotFoundError during test collection.
-    common = "pytest httpx sentry-sdk sqlmodel sqlalchemy alembic python-multipart email-validator python-jose passlib"
-    if framework == "Flask":
-        return f"pip install flask {common} -q"
-    return f"pip install fastapi uvicorn {common} -q"
-
-
-def _prepare_python_repo(repo_dir: Path, timeout: int, framework: str = "") -> str | None:
-    install_cmds: list[str] = []
-    req = repo_dir / "requirements.txt"
-    pyproject = repo_dir / "pyproject.toml"
-    if not req.exists() and not pyproject.exists():
-        req = repo_dir.parent / "requirements.txt"
-        pyproject = repo_dir.parent / "pyproject.toml"
-
-    minimal_cmd = _minimal_python_test_dependencies(framework)
-
-    if req.exists():
-        install_cmds.append(f"pip install -r {req} -q --ignore-requires-python")
-    elif pyproject.exists():
-        install_cmds.append(f"pip install {pyproject.parent} -q")
-
-    # Attempt repository requirements install (non-fatal — we fall back to minimal)
-    for command in install_cmds:
-        try:
-            proc = _run_install(command, repo_dir, timeout=min(timeout, 180))
-            if proc.returncode != 0:
-                output = (proc.stderr or proc.stdout or "")[:400]
-                logger.warning("Repository dependencies partial failure: %s", output)
-        except subprocess.TimeoutExpired:
-            logger.warning("Repository dependencies install timed out, falling back to minimal runner")
-
-    # Guarantee minimal test dependencies exist so testing is seamless
-    try:
-        proc = _run_install(minimal_cmd, repo_dir, timeout=90)
-        if proc.returncode == 0:
-            return None
-        return proc.stderr or proc.stdout or "Failed to install test runner dependencies"
-    except Exception as e:
-        return str(e)
-
-
-def _extract_missing_module(error_output: str) -> str | None:
-    """Parse a ModuleNotFoundError message and return the top-level package name."""
-    match = re.search(r"No module named '([A-Za-z0-9_.-]+)'", error_output)
-    if not match:
-        return None
-    mod = match.group(1).split(".")[0]  # get top-level package
-    # Map Python module name → PyPI package name for common mismatches
-    _module_to_pip: dict[str, str] = {
-        "sqlmodel": "sqlmodel",
-        "sentry_sdk": "sentry-sdk",
-        "jose": "python-jose",
-        "passlib": "passlib",
-        "dotenv": "python-dotenv",
-        "email_validator": "email-validator",
-        "multipart": "python-multipart",
-        "alembic": "alembic",
-        "celery": "celery",
-        "redis": "redis",
-        "boto3": "boto3",
-        "botocore": "botocore",
-        "stripe": "stripe",
-        "PIL": "Pillow",
-        "cv2": "opencv-python-headless",
-        "sklearn": "scikit-learn",
-        "yaml": "pyyaml",
-        "jwt": "PyJWT",
-        "cryptography": "cryptography",
-        "aiofiles": "aiofiles",
-        "starlette": "starlette",
-        "databases": "databases",
-        "tortoise": "tortoise-orm",
-        "beanie": "beanie",
-        "motor": "motor",
-        "pymongo": "pymongo",
-        "elasticsearch": "elasticsearch",
-    }
-    return _module_to_pip.get(mod, mod)
-
-
-def _find_python_syntax_errors(repo_dir: Path, limit: int = 20) -> list[str]:
-    """Parse application Python files before installing dependencies or running pytest."""
-    ignored_dirs = {
-        ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
-        ".pytest_cache", ".mypy_cache", ".tox", "build", "dist",
-        ".deploymind_generated", "site-packages",
-    }
-    errors: list[str] = []
-    for path in sorted(repo_dir.rglob("*.py")):
-        relative = path.relative_to(repo_dir)
-        if any(part.lower() in ignored_dirs for part in relative.parts):
-            continue
-        try:
-            compile(path.read_bytes(), str(path), "exec")
-        except SyntaxError as exc:
-            location = f"{relative.as_posix()}:{exc.lineno or 1}"
-            errors.append(f"SyntaxError: {location}: {exc.msg}")
-            if len(errors) >= limit:
-                break
-        except OSError as exc:
-            logger.debug("Could not read Python source during syntax preflight: %s (%s)", relative, exc)
-    return errors
-
-
 def explain_failure(error: str, evidence: list[str] | None = None, command: str | None = None) -> dict:
     evidence = evidence or []
     diagnostic_text = " ".join(evidence + [error])
@@ -1426,24 +1025,24 @@ def explain_failure(error: str, evidence: list[str] | None = None, command: str 
         repository_status = "incompatible_or_faulty"
     elif "no module named" in text or "modulenotfounderror" in text or "importerror" in text:
         category = "IMPORT_ERROR"
-        cause = "The generated test ran from an unexpected Python import path, or a repository module was missing."
+        cause = "The application could not import a required module or repository dependency."
         fix = "Verify the repository layout and make sure dependencies are listed in requirements.txt or pyproject.toml."
         repository_status = "incompatible_or_faulty"
     elif "could not find a version that satisfies the requirement" in text or "no matching distribution found" in text:
         category = "DEPENDENCY_INSTALL_FAILED"
-        cause = "Repository dependency installation failed before the generated tests could run."
-        fix = "Check the repository dependency file for invalid or private-only packages, then retry the AI-generated tests."
+        cause = "Repository dependency installation failed before the application could start."
+        fix = "Check the repository dependency file for invalid or private-only packages, then retry the build."
         repository_status = "incompatible_or_faulty"
     elif "syntaxerror" in text or "multiple exception types must be parenthesized" in text:
         category = "PYTHON_SYNTAX_ERROR"
         location = re.search(r"([A-Za-z0-9_./\\-]+\.py:\d+):\s*", diagnostic_text)
         location_text = f" at {location.group(1)}" if location else ""
         if "multiple exception types must be parenthesized" in text:
-            cause = f"Python could not import the application: an invalid except clause{location_text} stopped pytest collection before generated tests ran."
-            fix = "Wrap multiple exception classes in parentheses, for example: except (InvalidTokenError, ValidationError):, then rerun AI tests."
+            cause = f"Python could not import the application: an invalid except clause{location_text} prevented startup."
+            fix = "Wrap multiple exception classes in parentheses, for example: except (InvalidTokenError, ValidationError):, then retry the build."
         else:
-            cause = f"Python could not import the application: a syntax error{location_text} stopped pytest collection before generated tests ran."
-            fix = "Correct the Python syntax at the reported file and line, then rerun AI tests."
+            cause = f"Python could not import the application: a syntax error{location_text} prevented startup."
+            fix = "Correct the Python syntax at the reported file and line, then retry the build."
         repository_status = "incompatible_or_faulty"
     elif "uid 1000 is not unique" in text:
         category = "STAGING_IMAGE_USER_COLLISION"
@@ -1541,194 +1140,9 @@ def explain_failure(error: str, evidence: list[str] | None = None, command: str 
     }
 
 
-def _discover_python_entrypoint(repo_path: Path, framework: str) -> tuple[str | None, str | None]:
-    candidates = [
-        ("app/main.py", "app.main", "app"),
-        ("main.py", "main", "app"),
-        ("app/api.py", "app.api", "app"),
-        ("api.py", "api", "app"),
-        ("src/main.py", "src.main", "app"),
-        ("backend/app/main.py", "app.main", "app"),
-    ]
-    for rel, mod, attr in candidates:
-        candidate_file = repo_path / rel
-        if candidate_file.is_file():
-            content = candidate_file.read_text(encoding="utf-8", errors="ignore")
-            if "FastAPI(" in content or "Flask(" in content:
-                return mod, attr
-    return None, None
-
-
-@measured("ai_tests")
-def run_ai_generated_tests(project_id: int, repository_url: str, analysis: dict, timeout: int = 180) -> AITestRun:
-    ensure_repository_index(project_id, repository_url)
-    framework = (analysis.get("framework") or "").strip()
-    if framework not in {"FastAPI", "Flask"}:
-        return AITestRun(
-            status="skipped",
-            message="AI-generated execution is currently implemented for FastAPI and Flask repositories.",
-        )
-
-    module_name, app_attr = _entrypoint_module_and_attr(analysis.get("entrypoint"))
-
-    temp_dir = Path(settings.workspace_dir) / f"project_{project_id}_ai_tests"
-    app_dir = temp_dir / (analysis.get("source_subdir") or "")
-
-    try:
-        clone_repository(repository_url, temp_dir)
-        if not app_dir.is_dir():
-            app_dir = temp_dir
-
-        if not module_name or not app_attr:
-            module_name, app_attr = _discover_python_entrypoint(app_dir, framework)
-
-        if not module_name or not app_attr:
-            return AITestRun(
-                status="skipped",
-                message="A Python entrypoint could not be located before AI-generated tests could run.",
-            )
-
-        routes = _route_candidates(project_id)
-        inferences = _generate_test_inferences(framework, routes)
-        code = _python_test_file(framework, module_name, app_attr, routes)
-        prompt = (
-            f"{TEST_GENERATION_PROMPT}\n\n"
-            f"Framework: {framework}\nEntrypoint: {analysis.get('entrypoint') or f'{module_name}:{app_attr}'}\nRoutes: {json.dumps(routes)}"
-        )
-        llm_text = _safe_chat(prompt)
-        rationale = llm_text or "Generated route checks from the detected Python entrypoint and indexed routes."
-        case = GeneratedTestCase(
-            name="generated_api_checks",
-            rationale=rationale,
-            path=".deploymind_generated/test_ai_generated.py",
-            code=code,
-        )
-
-        # Resolve the directory that actually contains the Python package or module
-        module_pkg = module_name.split(".")[0]
-        python_path = app_dir
-        if not (app_dir / module_pkg).is_dir() and not (app_dir / f"{module_pkg}.py").is_file():
-            for sub in sorted(app_dir.iterdir()):
-                if sub.is_dir() and ((sub / module_pkg).is_dir() or (sub / f"{module_pkg}.py").is_file()):
-                    python_path = sub
-                    break
-
-        syntax_errors = _find_python_syntax_errors(python_path)
-        if syntax_errors:
-            syntax_output = "\n".join(syntax_errors)
-            failure = explain_failure(
-                "Python source syntax check failed",
-                [syntax_output],
-                command="Python source syntax preflight",
-            )
-            return AITestRun(
-                status="failed",
-                message="Python syntax errors prevent AI-generated tests from running",
-                command="Python source syntax preflight",
-                generated_tests=[case],
-                stderr=syntax_output,
-                failure_analysis=failure,
-                test_inferences=inferences,
-            )
-
-        removed_requirements = sanitize_requirements_file(python_path)
-
-        gen_dir = python_path / ".deploymind_generated"
-        gen_dir.mkdir(parents=True, exist_ok=True)
-        test_file = gen_dir / "test_ai_generated.py"
-        test_file.write_text(code, encoding="utf-8")
-
-        prepare_error = _prepare_python_repo(python_path, timeout=min(timeout, 240), framework=framework)
-        if prepare_error:
-            failure_res = explain_failure("Dependency install failed before AI tests", [prepare_error], command="pip install")
-            return AITestRun(
-                status="failed",
-                message="Dependency install failed before AI-generated tests",
-                generated_tests=[case],
-                stderr=prepare_error,
-                failure_analysis=failure_res,
-                test_inferences=inferences,
-            )
-
-        command = "pytest .deploymind_generated/test_ai_generated.py -q"
-        env = {**_child_env(), "PYTHONPATH": str(python_path)}
-
-        # Retry loop: if pytest fails with ModuleNotFoundError, auto-install
-        # the missing package and try again (up to 3 attempts). This handles
-        # repos that import non-standard libs (sqlmodel, jose, passlib, etc.)
-        # that are not in the minimal test dependencies list.
-        _max_retries = 3
-        _installed_extra: set[str] = set()
-        for _attempt in range(_max_retries):
-            proc = subprocess.run(
-                command,
-                cwd=python_path,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
-            if proc.returncode == 0:
-                break
-            combined_out = (proc.stdout or "") + (proc.stderr or "")
-            missing_pkg = _extract_missing_module(combined_out)
-            if (
-                missing_pkg
-                and missing_pkg not in _installed_extra
-                and "No module named" in combined_out
-                and _attempt < _max_retries - 1
-            ):
-                logger.info("Auto-installing missing package '%s' for AI tests (attempt %d)", missing_pkg, _attempt + 1)
-                try:
-                    _run_install(f"pip install {missing_pkg} -q", python_path, timeout=60)
-                    _installed_extra.add(missing_pkg)
-                    continue
-                except Exception as _install_err:
-                    logger.warning("Auto-install of '%s' failed: %s", missing_pkg, _install_err)
-            break  # no auto-install possible or no more retries
-
-        stdout = (proc.stdout or "")[-6000:]
-        stderr = (proc.stderr or "")[-6000:]
-        if proc.returncode == 0:
-            message = "AI-generated tests passed"
-            if removed_requirements:
-                message += f" after ignoring suspicious requirement lines: {', '.join(removed_requirements[:3])}"
-            return AITestRun(
-                status="passed",
-                message=message,
-                command=command,
-                generated_tests=[case],
-                stdout=stdout,
-                stderr=stderr,
-                test_inferences=inferences,
-            )
-        failure = explain_failure("AI-generated tests failed", [stdout, stderr], command=command)
-        return AITestRun(
-            status="failed",
-            message="AI-generated tests failed",
-            command=command,
-            generated_tests=[case],
-            stdout=stdout,
-            stderr=stderr,
-            failure_analysis=failure,
-            test_inferences=inferences,
-        )
-    except subprocess.TimeoutExpired:
-        failure = explain_failure("AI-generated tests timed out", command=command)
-        return AITestRun(
-            status="failed",
-            message=f"AI-generated tests timed out after {timeout}s",
-            generated_tests=[case] if 'case' in locals() else [],
-            failure_analysis=failure,
-            test_inferences=inferences if 'inferences' in locals() else [],
-        )
-    finally:
-        cleanup_repository(temp_dir)
-
-
 def _kubectl(args: list[str], timeout: int = 30) -> str:
     env = os.environ.copy()
+    env["KUBERC"] = "off"
     if settings.kubeconfig:
         env["KUBECONFIG"] = settings.kubeconfig
     proc = subprocess.run(

@@ -1,18 +1,34 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import ArchitectureGraph from './ArchitectureGraph'
 import {
   askRepositoryQuestion, cancelStaging, cleanupDeployment, configureAutoscaling, disableAutoscaling, getAutoscaling, clearProjectWorkspace, deleteProject, createProject,
-  deployProduction, deployStaging, getAnalysis,
-  getFiles, getHealth, getMonitoringDashboard, getPipeline, getProject, getSystemStatus,
+  deployProduction, initiateProduction, listApprovalHistory, deployStaging, getAnalysis,
+  getFiles, getHealth, getMonitoringDashboard, getNotifications, markAllNotificationsRead, markNotificationRead, getPipeline, getProject, getSystemStatus,
   listDeployments, listProjects,
   startAnalysis,
-  type Analysis, type Deployment, type GeneratedFile,
+  type Analysis, type ApprovalSummary, type Deployment, type GeneratedFile,
   type PipelineStep, type Project,
   type RepositoryAnswer, type MonitoringDashboard, type SystemStatus, type AutoscalingConfiguration, type AutoscalingStatus,
+  type NotificationItem,
 } from './api'
 
 // ─── helpers ───────────────────────────────────────────────────────────────
 
 type Page = 'overview' | 'monitoring' | 'repository' | 'assistant' | 'docker' | 'kubernetes' | 'logs'
+
+const NAV_GROUPS: { label: string; items: { id: Page; label: string; icon: string }[] }[] = [
+  { label: 'Workspace', items: [
+    { id: 'overview', label: 'Overview', icon: '⌂' },
+    { id: 'repository', label: 'Repository Intelligence', icon: '⌘' },
+    { id: 'assistant', label: 'AI Assistant', icon: '✦' },
+  ] },
+  { label: 'Engineering', items: [
+    { id: 'docker', label: 'Build & Container', icon: '▣' },
+    { id: 'kubernetes', label: 'Deployments', icon: '⇧' },
+    { id: 'monitoring', label: 'Monitoring', icon: '◉' },
+    { id: 'logs', label: 'Activity', icon: '≡' },
+  ] },
+]
 
 const PIPELINE_STEPS = [
   'Repository Analysis', 'Security', 'Docker', 'Kubernetes', 'Staging',
@@ -31,6 +47,19 @@ function statusBg(s: string) {
   if (s === 'running') return 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20'
   if (s === 'warning') return 'bg-orange-500/10 text-orange-400 border-orange-500/20'
   return 'bg-zinc-800 text-zinc-500 border-zinc-700'
+}
+function NavGlyph({ id }: { id: Page }) {
+  const common = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const }
+  const paths: Record<Page, React.ReactNode> = {
+    overview: <><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></>,
+    repository: <><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" /></>,
+    assistant: <><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6L12 3Z" /><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z" /></>,
+    docker: <><path d="m3 11 9-5 9 5v9l-9 2-9-2z" /><path d="m3 11 9 5 9-5M12 16v6M8 8l8 5M16 8 8 13" /></>,
+    kubernetes: <><circle cx="12" cy="12" r="3" /><circle cx="5" cy="5" r="1.7" /><circle cx="19" cy="5" r="1.7" /><circle cx="5" cy="19" r="1.7" /><circle cx="19" cy="19" r="1.7" /><path d="m10 10-3.8-3.8M14 10l3.8-3.8M10 14l-3.8 3.8M14 14l3.8 3.8" /></>,
+    monitoring: <><path d="M3 12h4l2.5-7 5 14 2.5-7h4" /></>,
+    logs: <><path d="M8 6h13M8 12h13M8 18h13" /><circle cx="4" cy="6" r=".8" /><circle cx="4" cy="12" r=".8" /><circle cx="4" cy="18" r=".8" /></>,
+  }
+  return <svg viewBox="0 0 24 24" aria-hidden="true" {...common}>{paths[id]}</svg>
 }
 function stepIcon(s: string) {
   if (s === 'completed') return '✓'
@@ -175,14 +204,44 @@ function FormattedText({ text, className = '' }: { text?: string | null; classNa
 
 // ─── main App ───────────────────────────────────────────────────────────────
 
+function StagingProgress({ status, phase, logs }: { status: string; phase: string; logs: Array<{ time?: string; message?: string }> }) {
+  const upper = status.toUpperCase()
+  const latest = logs.at(-1)?.message
+  const activity = `${latest || phase}`.toLowerCase()
+  const labels = ['Queued', 'Source preparation', 'Image build', 'Staging services', 'Application rollout', 'Smoke verification']
+  const step = upper === 'SUCCEEDED' || upper === 'HEALTHY'
+    ? labels.length - 1
+    : /smoke|verification/.test(activity) ? 5
+      : /application rollout|waiting for application|rollout/.test(activity) ? 4
+        : /starting staging|waiting for staging|applying kubernetes/.test(activity) ? 3
+          : /building container|loading image/.test(activity) || upper === 'BUILDING' ? 2
+            : /preparing repository|checking kubernetes/.test(activity) ? 1
+              : upper === 'QUEUED' ? 0 : 1
+  const width = upper === 'SUCCEEDED' || upper === 'HEALTHY' ? 100 : Math.round(step / (labels.length - 1) * 100)
+  const failed = ['FAILED', 'CANCELLED'].includes(upper)
+  return <div className="rounded border border-sky-800/50 bg-sky-950/20 p-4 text-xs">
+    <div className="mb-2 flex items-center justify-between gap-3"><span className="font-medium text-sky-200">Staging deployment progress</span><span className={`font-mono ${failed ? 'text-red-300' : 'text-sky-300'}`}>{upper === 'SUCCEEDED' || upper === 'HEALTHY' ? 'Complete' : failed ? 'Needs attention' : `${step} of ${labels.length - 1} milestones`}</span></div>
+    <div role="progressbar" aria-label="Staging deployment milestones" aria-valuemin={0} aria-valuemax={100} aria-valuenow={width} className="h-2 overflow-hidden rounded-full bg-zinc-800"><div className={`h-full rounded-full transition-[width] duration-300 ${failed ? 'bg-red-400' : 'bg-violet-400'}`} style={{ width: `${width}%` }} /></div>
+    <div className="mt-2 grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] text-zinc-500 sm:grid-cols-3 lg:grid-cols-6">{labels.map((label, index) => <span key={label} className={index < step || ((upper === 'SUCCEEDED' || upper === 'HEALTHY') && index === labels.length - 1) ? 'text-violet-200' : index === step ? failed ? 'text-red-300' : 'text-zinc-200' : ''}>{label}</span>)}</div>
+    <p className={`mt-2 text-[11px] ${failed ? 'text-red-200' : 'text-sky-200/80'}`}>{latest || phase}</p>
+  </div>
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>('overview')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [headerMenu, setHeaderMenu] = useState<'search' | 'notifications' | 'project' | null>(null)
+  const [projectSearch, setProjectSearch] = useState('')
   const [url, setUrl] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
   const [selected, setSelected] = useState<Project | null>(null)
   const [analysis, setAnalysis] = useState<Analysis | null>(null)
   const [pipeline, setPipeline] = useState<PipelineStep[]>([])
   const [monitoringData, setMonitoringData] = useState<MonitoringDashboard | null>(null)
+  const [notifications, setNotifications] = useState<NotificationItem[]>([])
+  const [notificationUnread, setNotificationUnread] = useState(0)
+  const [notificationsError, setNotificationsError] = useState<string | null>(null)
+  const [notificationsLoading, setNotificationsLoading] = useState(false)
   const [monitoringProjectFilter, setMonitoringProjectFilter] = useState('all')
   const [monitoringDeploymentFilter, setMonitoringDeploymentFilter] = useState('all')
   const [monitoringTimeFilter, setMonitoringTimeFilter] = useState('24h')
@@ -191,11 +250,13 @@ export default function App() {
   const [files, setFiles] = useState<GeneratedFile[]>([])
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [deployments, setDeployments] = useState<Deployment[]>([])
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalSummary[]>([])
   const [autoscalingStatus, setAutoscalingStatus] = useState<AutoscalingStatus | null>(null)
   const [autoscalingConfig, setAutoscalingConfig] = useState<AutoscalingConfiguration>({ min_replicas: 1, max_replicas: 3, target_cpu_utilization: 70, target_memory_utilization: null, behavior: { scale_up_stabilization_seconds: 0, scale_down_stabilization_seconds: 300 } })
   const [autoscalingBusy, setAutoscalingBusy] = useState(false)
   const [autoscalingError, setAutoscalingError] = useState<string | null>(null)
   const [qaResult, setQaResult] = useState<RepositoryAnswer | null>(null)
+  const [qaConversation, setQaConversation] = useState<{ question: string; answer: string; sources: RepositoryAnswer['sources'] }[]>([])
   const [question, setQuestion] = useState('What framework does this project use?')
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null)
   const [deploymentTarget, setDeploymentTarget] = useState('remote')
@@ -205,13 +266,38 @@ export default function App() {
   const [cancelingStaging, setCancelingStaging] = useState(false)
   const [deployingProd, setDeployingProd] = useState(false)
   const [askingQuestion, setAskingQuestion] = useState(false)
-  const [workerProgress, setWorkerProgress] = useState<string | null>(null)
+  const [assistantError, setAssistantError] = useState<string | null>(null)
+  const [showDeleteProject, setShowDeleteProject] = useState(false)
+  const [deletingProject, setDeletingProject] = useState(false)
+  const [projectDeleteResult, setProjectDeleteResult] = useState<string | null>(null)
+  const [projectDeleteSucceeded, setProjectDeleteSucceeded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [logs, setLogs] = useState<Array<{ tag: string; text: string; ts: string }>>([])
   const selectedProjectId = useRef<number | null>(null)
+  const headerActionsRef = useRef<HTMLDivElement | null>(null)
   const pollStartedAt = useRef<Record<number, number>>({})
   const autoscalingFormInitialized = useRef<Record<number, boolean>>({})
   const autoscalingDeploymentId = deployments.find(d => ['remote_staging', 'staging', 'production_green'].includes(d.deployment_type) && ['SUCCEEDED', 'healthy', 'staging_healthy', 'production_healthy', 'awaiting_approval'].includes(d.status))?.id ?? null
+
+  useEffect(() => {
+    setHeaderMenu(null)
+  }, [page])
+
+  useEffect(() => {
+    if (!headerMenu) return
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (!headerActionsRef.current?.contains(event.target as Node)) setHeaderMenu(null)
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHeaderMenu(null)
+    }
+    document.addEventListener('pointerdown', closeOnOutsidePointer)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsidePointer)
+      document.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [headerMenu])
 
   useEffect(() => {
     if (page !== 'kubernetes' || !selected || autoscalingDeploymentId == null) { setAutoscalingStatus(null); return }
@@ -242,6 +328,28 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    let active = true
+    let inFlight = false
+    const refreshNotifications = async () => {
+      if (inFlight) return
+      inFlight = true
+      setNotificationsLoading(current => current || notifications.length === 0)
+      try {
+        const result = await getNotifications()
+        if (active) { setNotifications(result.items); setNotificationUnread(result.unread_count); setNotificationsError(null) }
+      } catch (err) {
+        if (active) setNotificationsError(err instanceof Error ? err.message : 'Notifications could not be loaded.')
+      } finally {
+        if (active) setNotificationsLoading(false)
+        inFlight = false
+      }
+    }
+    void refreshNotifications()
+    const timer = window.setInterval(() => void refreshNotifications(), 45000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [])
+
+  useEffect(() => {
     if (systemStatus) setDeploymentTarget(systemStatus.deployment_target)
   }, [systemStatus?.deployment_target])
 
@@ -251,6 +359,20 @@ export default function App() {
     }, 60000)
     return () => window.clearInterval(timer)
   }, [])
+
+  useEffect(() => {
+    if (!selected || page !== 'kubernetes') return
+    const projectId = selected.id
+    let active = true
+    const refreshApprovalState = () => {
+      listApprovalHistory(projectId).then(result => {
+        if (active && selectedProjectId.current === projectId) setApprovalHistory(result.items)
+      }).catch(() => undefined)
+    }
+    refreshApprovalState()
+    const timer = window.setInterval(refreshApprovalState, 15000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [selected?.id, page])
 
   // Poll serially while a server-side operation is active. Stop after 30 minutes.
   useEffect(() => {
@@ -270,9 +392,13 @@ export default function App() {
         return
       }
       try {
-        const fresh = await getProject(selected.id)
+        const [fresh, freshPipeline, freshDeployments] = await Promise.all([
+          getProject(selected.id), getPipeline(selected.id), listDeployments(selected.id),
+        ])
         if (selectedProjectId.current !== selected.id) return
         setSelected(fresh)
+        setPipeline(freshPipeline)
+        setDeployments(freshDeployments)
         setProjects(current => current.map(project => project.id === fresh.id ? fresh : project))
         const operationActive = ['deploying', 'staging_cancel_requested', 'deploying_green', 'analyzing'].includes(fresh.status)
         if (!operationActive) {
@@ -291,18 +417,20 @@ export default function App() {
   // Sync sub-results from analysis_result
   useEffect(() => {
     setQaResult(null)
+    setQaConversation([])
   }, [selected?.id, analysis?.created_at])
 
   async function loadProject(project: Project, isManual = false) {
     if (isManual) setError(null)
     selectedProjectId.current = project.id
     setSelected(project)
-    const [a, steps, fresh, generated, deps] = await Promise.all([
+  const [a, steps, fresh, generated, deps, approvals] = await Promise.all([
       getAnalysis(project.id),
       getPipeline(project.id),
       getProject(project.id),
       getFiles(project.id),
       listDeployments(project.id),
+      listApprovalHistory(project.id).catch(() => ({ items: [], count: 0 })),
     ])
     if (selectedProjectId.current !== project.id) return
     setAnalysis(a)
@@ -314,6 +442,7 @@ export default function App() {
       return generated.some(f => f.filename === prev) ? prev : generated[0]?.filename ?? null
     })
     setDeployments(deps)
+    setApprovalHistory(approvals.items)
     setProjects(prev => prev.map(p => p.id === fresh.id ? fresh : p))
   }
 
@@ -359,24 +488,21 @@ export default function App() {
       : selected
     if (!target) { setMonitoringError('Choose a project before starting analysis.'); return }
     setBusy(true)
-    setWorkerProgress('Queueing repository analysis on the EC2 worker…')
     setMonitoringError(null)
     try {
-      await startAnalysis(target.id, setWorkerProgress)
+      await startAnalysis(target.id)
       await loadProject(target)
       await loadMonitoring()
     } catch (err) {
       setMonitoringError(err instanceof Error ? err.message : 'Analysis could not be started')
     } finally {
       setBusy(false)
-      setWorkerProgress(null)
     }
   }
 
   async function onAnalyze(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
-    setWorkerProgress('Queueing repository analysis on the EC2 worker…')
     setError(null)
     log('Analysis', `Starting analysis for ${url}`)
     try {
@@ -385,7 +511,7 @@ export default function App() {
       setSelected(project)
       setProjects(prev => [project, ...prev.filter(p => p.id !== project.id)])
       log('Analysis', 'Repository cloned — running pipeline…')
-      const result = await startAnalysis(project.id, setWorkerProgress)
+      const result = await startAnalysis(project.id)
       setAnalysis(result)
       const [steps, fresh, generated, deps] = await Promise.all([
         getPipeline(project.id), getProject(project.id),
@@ -405,7 +531,6 @@ export default function App() {
       if (selected) getPipeline(selected.id).then(setPipeline).catch(() => undefined)
     } finally {
       setBusy(false)
-      setWorkerProgress(null)
     }
   }
 
@@ -413,20 +538,40 @@ export default function App() {
     e.preventDefault()
     if (!selected || !question.trim()) return
     setAskingQuestion(true)
-    setWorkerProgress('Sending your question to the EC2 worker…')
-    setError(null)
+    setAssistantError(null)
     log('Q&A', `Question: ${question}`)
     try {
-      const result = await askRepositoryQuestion(selected.id, question.trim(), setWorkerProgress)
+      const result = await askRepositoryQuestion(selected.id, question.trim(), undefined,
+        qaConversation.slice(-6).map(turn => ({ question: turn.question, answer: turn.answer })))
       setQaResult(result)
+      setQaConversation(turns => [...turns.slice(-11), { question: question.trim(), answer: result.answer, sources: result.sources }])
       log('Q&A', `Answer received (${result.sources.length} sources)`)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Q&A failed'
-      setError(msg)
+      setAssistantError(msg)
       log('Q&A', `ERROR: ${msg}`)
     } finally {
       setAskingQuestion(false)
-      setWorkerProgress(null)
+    }
+  }
+
+  async function onConfirmDeleteProject() {
+    if (!selected || deletingProject) return
+    setDeletingProject(true)
+    setProjectDeleteResult(null)
+    setProjectDeleteSucceeded(false)
+    setError(null)
+    try {
+      // The dialog is the deliberate confirmation; the backend still checks the
+      // project identity and all active-operation/resource safeguards.
+      const result = await deleteProject(selected.id, selected.repository_name)
+      setProjectDeleteResult(result.message)
+      setProjectDeleteSucceeded(true)
+      setProjects(await listProjects())
+    } catch (err) {
+      setProjectDeleteResult(err instanceof Error ? err.message : 'Project deletion failed')
+    } finally {
+      setDeletingProject(false)
     }
   }
 
@@ -486,6 +631,8 @@ export default function App() {
       window.alert(result.message || `Approval request ${result.status}`)
       const fresh = await getProject(selected.id)
       setSelected(fresh)
+      const approvalData = await listApprovalHistory(selected.id).catch(() => ({ items: [], count: 0 }))
+      setApprovalHistory(approvalData.items)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Approval request could not be submitted'
       setError(message)
@@ -495,9 +642,36 @@ export default function App() {
     }
   }
 
+  async function onInitiateProduction() {
+    if (!selected) return
+    if (!window.confirm('Start production promotion for the manager-approved release? CodeDeck will deploy the approved staging image and report the rollout result.')) return
+    setDeployingProd(true)
+    setError(null)
+    try {
+      const result = await initiateProduction(selected.id)
+      log('Release', result.message)
+      window.alert(result.message)
+      await loadProject(selected)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Production promotion could not be started'
+      setError(message)
+      log('Release', `Production initiation error: ${message}`)
+    } finally {
+      setDeployingProd(false)
+    }
+  }
+
   // ── derived ─────────────────────────────────────────────────────────────
   const pipelineMap = Object.fromEntries(pipeline.map(s => [s.name, s]))
   const extra = (analysis?.analysis_result ?? {}) as Record<string, unknown>
+  const repositoryIntel = extra.repository_intelligence as {
+    dependencies?: { name: string; version: string; ecosystem: string; manifest: string }[]
+    outdated_dependencies?: { package: string; installed_version: string; declared_version: string; manifest: string }[]
+    vulnerability_analysis?: { source: string; status: string; checked_at: string | null; message: string; vulnerability_count: number; severity_counts: Record<string, number>; findings: { package: string; installed_version: string; vulnerable_range: string; severity: string; id: string; aliases: string[]; description: string; fixed_version: string | null; references: string[] }[] }
+    architecture?: { status: string; file_count: number; truncated: boolean; nodes: { id: string; label: string; kind: string; file_path: string | null; file_count: number; source_paths: string[] }[]; edges: { source: string; target: string; kind: string; evidence_count: number }[] }
+    quality_findings?: { kind: string; priority: string; path: string; line: number; title: string; evidence: string; suggestion: string }[]
+    impact_analysis?: { status: string; evidence: string; changed_files: string[]; affected_modules: string[]; related_tests: string[]; risks: { category: string; confidence: string; message: string }[]; recommended_tests: string[] }
+  } | undefined
   const dockerResult = extra.docker_result as { message?: string; dockerfile?: string } | undefined
   const deploymentContract = extra.deployment_contract as {
     status?: string; target?: string; preview_path?: string; entrypoint?: string | null; summary?: string
@@ -509,37 +683,39 @@ export default function App() {
       ? (analysis.analysis_result.detected_services as string[]).join(', ')
       : 'backend, frontend'
   const latestDeployment = deployments[0]
+  const latestStagingDeployment = deployments.find(d => ['remote_staging', 'staging'].includes(d.deployment_type))
+  const latestApproval = approvalHistory[0]
+  const stagingSucceeded = ['SUCCEEDED', 'healthy', 'staging_healthy'].includes(latestStagingDeployment?.status ?? '')
+  const stagingForCurrentAnalysis = Boolean(stagingSucceeded && analysis?.created_at && latestStagingDeployment?.created_at &&
+    new Date(latestStagingDeployment.created_at).getTime() >= new Date(analysis.created_at).getTime())
   const latestDeploymentImage = (latestDeployment?.details as { image?: string } | null)?.image
   const smokeResult = (latestDeployment?.details as { smoke?: Record<string, unknown> } | null)?.smoke
   const remoteApplicationUrl = typeof smokeResult?.url === 'string' ? smokeResult.url : null
   const failureAnalysis = (latestDeployment?.details as { failure_analysis?: Record<string, unknown> } | null)?.failure_analysis
   const stagingStep = pipelineMap['Staging']
   const stagingPhase = stagingStep?.result ?? 'Queued for staging deployment'
-  const stagingIsActive = selected?.status === 'deploying' || selected?.status === 'staging_cancel_requested' || stagingStep?.status === 'running'
+  const remoteStagingActive = ['QUEUED', 'RUNNING', 'BUILDING', 'DEPLOYING', 'VERIFYING'].includes((latestStagingDeployment?.status ?? '').toUpperCase())
+  const staleCancellation = selected?.status === 'staging_cancel_requested' && !remoteStagingActive
+  const stagingIsActive = !staleCancellation && (selected?.status === 'deploying' || selected?.status === 'staging_cancel_requested' || stagingStep?.status === 'running')
 
   // ── sidebar ─────────────────────────────────────────────────────────────
-  const NAV: { id: Page; label: string; icon: string }[] = [
-    { id: 'overview', label: 'Dashboard', icon: '⌂' },
-    { id: 'repository', label: 'Repository', icon: '⌘' },
-    { id: 'docker', label: 'Build', icon: '▣' },
-    { id: 'kubernetes', label: 'Deployments', icon: '⇧' },
-    { id: 'monitoring', label: 'App health', icon: '◉' },
-    { id: 'assistant', label: 'AI Assistant', icon: '✦' },
-    { id: 'logs', label: 'Activity', icon: '≡' },
-  ]
+  const NAV = NAV_GROUPS.flatMap(group => group.items)
 
   return (
     <div className="codedeck-workspace flex h-screen overflow-hidden bg-zinc-950 text-zinc-200 font-sans">
       {/* ── Sidebar ── */}
-      <aside className="flex w-52 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900">
+      <aside className={`codedeck-sidebar flex shrink-0 flex-col border-r border-zinc-800 bg-zinc-900 ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         {/* Brand */}
-        <div className="border-b border-zinc-800 px-4 py-4">
-          <div className="text-xs tracking-widest text-zinc-500 uppercase">AI DevOps</div>
-          <div className="mt-0.5 text-lg font-bold tracking-tight text-white">CodeDeck</div>
+        <div className="sidebar-brand border-b border-zinc-800 px-4 py-4">
+          <div className="brand-lockup">
+            <div className="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></div>
+            {!sidebarCollapsed && <div className="brand-copy"><div className="text-[15px] font-semibold tracking-tight text-white">CodeDeck</div><div className="mt-0.5 text-[10px] text-zinc-500">Engineering workspace</div></div>}
+          </div>
+          <button className="sidebar-collapse-button" onClick={() => setSidebarCollapsed(value => !value)} aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}>{sidebarCollapsed ? '›' : '‹'}</button>
         </div>
 
         {/* Repo selector */}
-        <div className="border-b border-zinc-800 px-3 py-3">
+        <div className="sidebar-project border-b border-zinc-800 px-3 py-3">
           <div className="text-[10px] uppercase tracking-widest text-zinc-600 mb-1">Repository</div>
           {selected ? (
             <div className="text-xs text-zinc-300 truncate" title={selected.repository_url}>
@@ -559,23 +735,27 @@ export default function App() {
         </div>
 
         {/* Nav */}
-        <nav className="flex-1 overflow-y-auto py-2">
-          {NAV.map(({ id, label, icon }) => (
-            <button
-              key={id}
-              onClick={() => setPage(id)}
-              className={`flex w-full items-center gap-2.5 px-4 py-2 text-xs transition-colors ${
-                page === id
-                  ? 'bg-zinc-800 text-white'
-                  : 'text-zinc-500 hover:bg-zinc-800/50 hover:text-zinc-300'
-              }`}
-              title={label}
-              aria-current={page === id ? 'page' : undefined}
-            >
-              <span className="text-base">{icon}</span>
-              {label}
-            </button>
-          ))}
+        <nav className="flex-1 overflow-y-auto py-3" aria-label="Main navigation">
+          {NAV_GROUPS.map(group => <div key={group.label} className="nav-group mb-4">
+            <div className="nav-group-label px-5 pb-1.5 text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-600">{group.label}</div>
+            {group.items.map(({ id, label }) => (
+              <button
+                key={id}
+                onClick={() => { setHeaderMenu(null); setPage(id) }}
+                className={`flex w-full items-center gap-2.5 px-4 py-2 text-xs transition-colors ${
+                  page === id
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-500 hover:bg-zinc-800/50 hover:text-zinc-300'
+                }`}
+                title={sidebarCollapsed ? label : undefined}
+                aria-label={label}
+                aria-current={page === id ? 'page' : undefined}
+              >
+                <span className="nav-icon" aria-hidden="true"><NavGlyph id={id} /></span>
+                <span className="nav-item-label">{label}</span>
+              </button>
+            ))}
+          </div>)}
         </nav>
 
         {/* API status */}
@@ -590,27 +770,70 @@ export default function App() {
       {/* ── Main content ── */}
       <div className="flex flex-1 flex-col overflow-hidden">
         {/* Top bar */}
-        <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-6 py-3">
+        <header className="codedeck-topbar flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-6 py-3">
           <div className="flex items-center gap-3">
             <span className="text-xs uppercase tracking-widest text-zinc-500">{NAV.find(n => n.id === page)?.label}</span>
           </div>
-          <div className="flex items-center gap-3">
+          <div ref={headerActionsRef} className="codedeck-header-actions flex items-center gap-3">
+            <div className="relative header-menu header-search">
+              <button type="button" aria-expanded={headerMenu === 'search'} aria-controls="project-search-menu" aria-label="Search projects" title="Search projects" onClick={() => setHeaderMenu(current => current === 'search' ? null : 'search')} className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300">⌕ <span className="search-hint">Search projects</span></button>
+              {headerMenu === 'search' && <div id="project-search-menu" role="dialog" aria-label="Search connected projects" className="header-menu-panel absolute right-0 mt-2 w-[min(22rem,calc(100vw-5rem))] rounded-lg border border-zinc-700 bg-zinc-900 p-2 shadow-2xl">
+                <input autoFocus value={projectSearch} onChange={event => setProjectSearch(event.target.value)} placeholder="Find a connected repository…" aria-label="Search connected projects" className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600" />
+                <div className="mt-2 max-h-64 overflow-y-auto">
+                  {projects.filter(project => project.repository_name.toLowerCase().includes(projectSearch.toLowerCase()) || project.repository_url.toLowerCase().includes(projectSearch.toLowerCase())).slice(0, 12).map(project => <button key={project.id} type="button" onClick={async () => { setHeaderMenu(null); try { await loadProject(project, true); setPage('repository'); setProjectSearch('') } catch (err) { setError(err instanceof Error ? err.message : 'Project could not be loaded') } }} className="flex w-full items-center justify-between rounded px-2.5 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"><span className="truncate">{project.repository_name}</span><span className="ml-2 shrink-0 text-[10px] text-zinc-500">{project.status}</span></button>)}
+                  {projects.length === 0 && <p className="px-2.5 py-3 text-xs text-zinc-500">No connected projects yet.</p>}
+                  {projects.length > 0 && !projects.some(project => project.repository_name.toLowerCase().includes(projectSearch.toLowerCase()) || project.repository_url.toLowerCase().includes(projectSearch.toLowerCase())) && <p className="px-2.5 py-3 text-xs text-zinc-500">No repositories match that search.</p>}
+                </div>
+              </div>}
+            </div>
+            <div className="relative header-menu">
+              <button type="button" aria-expanded={headerMenu === 'notifications'} aria-controls="notifications-menu" aria-label={`Notifications, ${notificationUnread} unread`} onClick={() => setHeaderMenu(current => current === 'notifications' ? null : 'notifications')} className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200">
+                Notifications{notificationUnread > 0 ? <span className="ml-2 rounded-full bg-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-950">{notificationUnread}</span> : null}
+              </button>
+              {headerMenu === 'notifications' && <div id="notifications-menu" role="dialog" aria-label="Notifications" className="header-menu-panel absolute right-0 mt-2 max-h-[70vh] w-[min(24rem,calc(100vw-5rem))] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-2 shadow-xl">
+                <div className="flex items-center justify-between border-b border-zinc-100 px-2 py-2">
+                  <strong className="text-xs text-zinc-900">Notifications</strong>
+                  {notificationUnread > 0 && <button className="text-[10px] font-semibold text-violet-800" onClick={async () => {
+                    try { await markAllNotificationsRead(); setNotifications(items => items.map(item => ({ ...item, read_at: new Date().toISOString() }))); setNotificationUnread(0) }
+                    catch (err) { setNotificationsError(err instanceof Error ? err.message : 'Could not update notifications.') }
+                  }}>Mark all read</button>}
+                </div>
+                {notificationsError ? <p role="alert" className="px-2 py-3 text-xs text-red-700">{notificationsError}</p>
+                  : notificationsLoading && notifications.length === 0 ? <p className="px-2 py-3 text-xs text-zinc-600">Loading notifications…</p>
+                  : notifications.length === 0 ? <p className="px-2 py-3 text-xs text-zinc-600">You’re all caught up.</p>
+                  : notifications.map(item => <button key={item.id} onClick={async () => {
+                    setHeaderMenu(null)
+                    try {
+                      if (!item.read_at) { await markNotificationRead(item.id); setNotifications(rows => rows.map(row => row.id === item.id ? { ...row, read_at: new Date().toISOString() } : row)); setNotificationUnread(count => Math.max(0, count - 1)) }
+                      const project = projects.find(row => row.id === item.project_id)
+                      if (project) { await loadProject(project); setPage(item.type.includes('production') || item.type.includes('deployment') ? 'kubernetes' : 'overview') }
+                      else if (item.approval_id) setPage('kubernetes')
+                    } catch (err) { setNotificationsError(err instanceof Error ? err.message : 'Could not open notification.') }
+                  }} className={`block w-full border-b border-zinc-100 px-2 py-2 text-left hover:bg-violet-50 ${item.read_at ? 'bg-white' : 'bg-violet-50/70'}`}>
+                    <span className="block text-xs font-semibold text-zinc-900">{item.title}</span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-zinc-700">{item.message}</span>
+                    <span className="mt-1 block text-[10px] text-zinc-500">{item.created_at ? new Date(item.created_at).toLocaleString() : 'Time unavailable'}</span>
+                  </button>)}
+              </div>}
+            </div>
             {selected && (
-              <span className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1 text-xs text-zinc-300">
+              <span className="project-context-pill rounded border border-zinc-700 bg-zinc-800 px-3 py-1 text-xs text-zinc-300">
                 {selected.repository_name}
               </span>
             )}
             {selected && (
-              <details className="relative">
-                <summary className="cursor-pointer rounded border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300">Project actions</summary>
-                <div className="absolute right-0 z-20 mt-2 flex min-w-48 flex-col gap-1 rounded border border-zinc-700 bg-white p-2 shadow-lg">
+              <div className="relative header-menu">
+                <button type="button" aria-expanded={headerMenu === 'project'} aria-controls="project-actions-menu" onClick={() => setHeaderMenu(current => current === 'project' ? null : 'project')} className="cursor-pointer rounded border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300">Project actions</button>
+                {headerMenu === 'project' && <div id="project-actions-menu" role="menu" aria-label="Project actions" className="header-menu-panel absolute right-0 mt-2 flex min-w-48 flex-col gap-1 rounded border border-zinc-700 bg-white p-2 shadow-lg">
                 <button className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800" onClick={async () => {
+                  setHeaderMenu(null)
                   if (!window.confirm('Clear the cloned repository and temporary deployment copies? Analysis results, generated files, deployment history, and Kubernetes resources will remain.')) return
                   setError(null)
                   try { const result = await clearProjectWorkspace(selected.id); window.alert(result.message); }
                   catch (err) { setError(err instanceof Error ? err.message : 'Workspace cleanup failed') }
                 }}>Clear Repository Files</button>
                 <button className="rounded border border-amber-800 px-2 py-1 text-[11px] text-amber-300 hover:bg-amber-950/30" onClick={async () => {
+                  setHeaderMenu(null)
                   const owned = deployments.filter(d => ['remote_staging', 'staging'].includes(d.deployment_type) && ['SUCCEEDED', 'healthy', 'staging_healthy', 'FAILED', 'failed'].includes(d.status))
                   if (!owned.length) { setError('No safely identifiable completed staging deployment is available to undeploy.'); return }
                   const inventory = owned.map(d => {
@@ -626,26 +849,15 @@ export default function App() {
                     await loadProject(selected)
                   } catch (err) { setError(err instanceof Error ? err.message : 'Undeploy did not complete') }
                 }}>Undeploy Application</button>
-                <button className="rounded border border-red-900 px-2 py-1 text-[11px] text-red-300 hover:bg-red-950/30" onClick={async () => {
-                  const name = window.prompt(`Permanently delete ${selected.repository_name}? This removes all associated analysis, generated files, pipeline steps, and deployment history. Type the project name to continue.`)
-                  if (name === null) return
-                  setError(null)
-                  try {
-                    const result = await deleteProject(selected.id, name)
-                    window.alert(result.message)
-                    setSelected(null)
-                    setAnalysis(null); setFiles([]); setDeployments([])
-                    setProjects(await listProjects())
-                  } catch (err) { setError(err instanceof Error ? err.message : 'Project deletion failed') }
-                }}>Delete Project</button>
-                </div>
-              </details>
+                <button className="rounded border border-red-900 px-2 py-1 text-[11px] text-red-300 hover:bg-red-950/30" onClick={() => { setHeaderMenu(null); setProjectDeleteResult(null); setProjectDeleteSucceeded(false); setShowDeleteProject(true) }}>Delete Project</button>
+                </div>}
+              </div>
             )}
-            {selected && files.length > 0 && (
+            {selected && files.length > 0 && !stagingForCurrentAnalysis && (
               <>
                 <button
-                  onClick={() => { setPage('kubernetes'); onDeployStaging() }}
-                  disabled={deploying || busy}
+                  onClick={() => { setHeaderMenu(null); setPage('kubernetes'); onDeployStaging() }}
+                  disabled={deploying || busy || stagingIsActive}
                   className="rounded bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600 disabled:opacity-50"
                 >
                   {deploying ? 'Deploying…' : 'Deploy Staging'}
@@ -657,13 +869,7 @@ export default function App() {
 
         {/* Page content */}
         <main className="flex-1 overflow-y-auto p-6">
-          {workerProgress && (
-            <div role="status" className="mb-4 flex items-center gap-3 rounded border border-violet-200 bg-violet-50 px-4 py-3 text-sm text-zinc-900">
-              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-violet-600" />
-              <span className="min-w-0 truncate font-semibold">{workerProgress}</span>
-            </div>
-          )}
-          {error && (
+          {error && page !== 'assistant' && (
             <div className="mb-4 rounded border border-red-700/50 bg-red-950/40 px-4 py-3 text-sm text-red-300">
               <span className="font-semibold">Action needed: </span>{friendlyError(error)}
               <button onClick={() => setError(null)} className="ml-3 text-red-500 hover:text-red-300">✕</button>
@@ -672,74 +878,73 @@ export default function App() {
 
           {/* ── OVERVIEW ── */}
           {page === 'overview' && (
-            <div className="space-y-6 max-w-3xl">
-              <SectionTitle>GitHub Repository</SectionTitle>
-              <form onSubmit={onAnalyze} className="flex gap-2">
-                <input
-                  type="url"
-                  required
-                  value={url}
-                  onChange={e => setUrl(e.target.value)}
-                  placeholder="https://github.com/owner/repo"
-                  className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500"
-                />
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="rounded bg-sky-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-sky-600 disabled:opacity-50"
-                >
-                  {busy ? 'Analyzing…' : 'Analyze'}
-                </button>
-              </form>
+            <div className="dashboard-page">
+              <section className="dashboard-hero">
+                <div className="hero-copy">
+                  <div className="eyebrow"><span className="hero-dot" />ENGINEERING WORKSPACE</div>
+                  <h1>{new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening'}. Here's your engineering overview.</h1>
+                  <p>Repository health, delivery activity, and deployment status from your connected CodeDeck projects.</p>
+                  {selected && <div className="hero-context"><span className="context-label">ACTIVE PROJECT</span><strong>{selected.repository_name}</strong><span className="context-divider">/</span><span>{selected.status.replaceAll('_', ' ')}</span></div>}
+                </div>
+                <div className="hero-actions">
+                  {selected && <button onClick={() => setPage('repository')} className="hero-secondary">Repository details <span>↗</span></button>}
+                  <button onClick={() => setPage('assistant')} disabled={!selected} className="hero-primary">Ask CodeDeck <span>↗</span></button>
+                </div>
+              </section>
 
-              {projects.length > 0 && (
-                <>
-                  <SectionTitle>Recent Projects</SectionTitle>
-                  <div className="space-y-1.5">
-                    {projects.slice(0, 8).map(p => (
-                      <button
-                        key={p.id}
-                        onClick={() => loadProject(p, true).catch(err => setError(String(err.message || err)))}
-                        className={`flex w-full items-center justify-between rounded border px-3 py-2 text-left text-xs transition ${
-                          selected?.id === p.id ? 'border-sky-700 bg-sky-950/40 text-sky-300' : 'border-zinc-800 hover:border-zinc-700 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        <span className="font-medium">{p.repository_name}</span>
-                        <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] ${
-                          p.status === 'ready' || p.status === 'staging_healthy' ? 'bg-emerald-900 text-emerald-400'
-                          : p.status === 'failed' ? 'bg-red-900 text-red-400'
-                          : 'bg-zinc-800 text-zinc-500'
-                        }`}>{p.status}</span>
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
+              <section className="dashboard-metrics" aria-label="Workspace metrics">
+                <article className="metric-card"><div className="metric-top"><span className="metric-symbol">⌂</span><span className="metric-caption">PORTFOLIO</span></div><div className="metric-value">{projects.length}</div><div className="metric-label">Connected projects</div></article>
+                <article className="metric-card"><div className="metric-top"><span className="metric-symbol indigo">⌘</span><span className="metric-caption">SELECTED PROJECT</span></div><div className="metric-value metric-word">{selected?.status?.replaceAll('_', ' ') ?? '—'}</div><div className="metric-label">Repository status</div></article>
+                <article className="metric-card"><div className="metric-top"><span className="metric-symbol cyan">◇</span><span className="metric-caption">LATEST SCAN</span></div><div className="metric-value">{repositoryIntel?.vulnerability_analysis?.status === 'available' ? repositoryIntel.vulnerability_analysis.vulnerability_count : '—'}</div><div className="metric-label">Advisories · selected repo</div></article>
+                <article className="metric-card"><div className="metric-top"><span className="metric-symbol green">⇧</span><span className="metric-caption">DELIVERY</span></div><div className="metric-value">{deployments.filter(item => ['QUEUED', 'RUNNING', 'BUILDING', 'DEPLOYING', 'VERIFYING'].includes(item.status)).length}</div><div className="metric-label">Active project operations</div></article>
+              </section>
 
-              {selected && (
-                <details className="rounded border border-zinc-800 bg-zinc-900/40 p-4">
-                  <summary className="cursor-pointer text-sm font-semibold text-zinc-200">Pipeline status <span className="ml-2 text-xs font-normal text-zinc-500">View stage results</span></summary>
-                  <div className="mt-4 space-y-1">
-                    {PIPELINE_STEPS.map(name => {
-                      const step = pipelineMap[name]
-                      const s = step?.status ?? 'pending'
-                      return (
-                        <div key={name} className="flex items-start gap-3 rounded border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs">
-                          <span className={`shrink-0 font-bold ${statusColor(s)}`}>{stepIcon(s)}</span>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex justify-between">
-                              <span className="text-zinc-300">{name}</span>
-                              <span className={`ml-2 shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${statusBg(s)}`}>{s}</span>
-                            </div>
-                            {step?.result && <div className="mt-0.5 truncate text-zinc-500">{step.result}</div>}
-                            {step?.error && <div className="mt-0.5 truncate text-red-400">{friendlyError(step.error)}</div>}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </details>
-              )}
+              <div className="dashboard-grid">
+                <section className="dashboard-panel project-panel">
+                  <div className="panel-heading"><div><h2>Projects</h2><p>Repositories connected to this workspace</p></div><span className="panel-count">{projects.length}</span></div>
+                  <form onSubmit={onAnalyze} className="connect-form">
+                    <input type="url" required value={url} onChange={e => setUrl(e.target.value)} placeholder="Connect a GitHub repository URL" aria-label="GitHub repository URL" />
+                    <button type="submit" disabled={busy}>{busy ? 'Analyzing…' : 'Connect repository'}</button>
+                  </form>
+                  {projects.length > 0 ? <div className="project-list">{projects.slice(0, 8).map(project => (
+                    <button key={project.id} onClick={() => loadProject(project, true).catch(err => setError(String(err.message || err)))} className={`project-row ${selected?.id === project.id ? 'selected' : ''}`}>
+                      <span className="project-avatar" aria-hidden="true">{project.repository_name.slice(0, 1).toUpperCase()}</span>
+                      <span className="project-main"><strong>{project.repository_name}</strong><small>{project.repository_url.replace(/^https?:\/\//, '')}</small></span>
+                      <span className={`project-status ${project.status === 'ready' || project.status === 'staging_healthy' ? 'healthy' : project.status === 'failed' ? 'failed' : ''}`}><i />{project.status.replaceAll('_', ' ')}</span>
+                      <span className="project-date">{project.created_at ? new Date(project.created_at).toLocaleDateString() : '—'}</span>
+                      <span className="project-arrow">›</span>
+                    </button>
+                  ))}</div> : <div className="dashboard-empty"><span>⌘</span><strong>No repositories connected</strong><p>Connect a repository to start analysis and delivery.</p></div>}
+                  {projects.length > 8 && <button className="panel-link" onClick={() => { const search = document.querySelector<HTMLDetailsElement>('.header-search'); search?.setAttribute('open', ''); search?.querySelector('input')?.focus() }}>Search all projects <span>→</span></button>}
+                </section>
+
+                <section className="dashboard-panel health-panel">
+                  <div className="panel-heading"><div><h2>Repository health</h2><p>{selected?.repository_name ?? 'Select a project to view current findings'}</p></div>{selected && <button className="panel-link" onClick={() => setPage('repository')}>Open <span>↗</span></button>}</div>
+                  {selected && analysis ? <div className="health-content">
+                    <div className="health-score"><div className="score-ring"><span>{analysis.security_score ?? '—'}</span><small>/100</small></div><div><strong>Security score</strong><p>From the latest persisted repository scan</p></div></div>
+                    <div className="health-row"><span>Framework</span><strong>{analysis.framework ?? 'Not detected'}</strong></div>
+                    <div className="health-row"><span>Dependency scan</span><strong className={repositoryIntel?.vulnerability_analysis?.status === 'available' ? 'positive' : 'neutral'}>{repositoryIntel?.vulnerability_analysis?.status === 'available' ? `${repositoryIntel.vulnerability_analysis.vulnerability_count} advisory matches` : 'Unavailable'}</strong></div>
+                  </div> : <div className="dashboard-empty compact"><strong>Repository data not loaded</strong><p>Open a connected project to see analysis-backed health details.</p></div>}
+                </section>
+
+                <section className="dashboard-panel delivery-panel">
+                  <div className="panel-heading"><div><h2>Delivery activity</h2><p>Persisted deployments and worker jobs for the selected project</p></div>{selected && <button className="panel-link" onClick={() => setPage('kubernetes')}>Deployments <span>→</span></button>}</div>
+                  {deployments.length > 0 ? <div className="delivery-list">{deployments.slice(0, 5).map((deployment, index) => <div className="delivery-row" key={deployment.id}>
+                    <span className={`delivery-marker ${['SUCCEEDED', 'healthy', 'staging_healthy', 'production_healthy'].includes(deployment.status) ? 'success' : deployment.status === 'FAILED' || deployment.status === 'failed' ? 'failure' : 'in-progress'}`}>{['SUCCEEDED', 'healthy', 'staging_healthy', 'production_healthy'].includes(deployment.status) ? '✓' : deployment.status === 'FAILED' || deployment.status === 'failed' ? '!' : '·'}</span>
+                    {index < Math.min(deployments.length, 5) - 1 && <span className="delivery-line" />}
+                    <div className="delivery-detail"><div><strong>{deployment.deployment_type.replaceAll('_', ' ')}</strong><span className="delivery-status">{deployment.status}</span></div><small>{deployment.created_at ? new Date(deployment.created_at).toLocaleString() : 'Timestamp unavailable'}</small></div>
+                  </div>)}</div> : <div className="dashboard-empty compact"><strong>No delivery activity recorded</strong><p>Deployment history will appear here after a project has a recorded operation.</p></div>}
+                </section>
+
+                <section className="dashboard-panel pipeline-panel">
+                  <div className="panel-heading"><div><h2>Analysis pipeline</h2><p>{selected ? `Latest persisted stage state · ${selected.repository_name}` : 'Select a project to view stage results'}</p></div></div>
+                  {selected ? <div className="pipeline-list">{PIPELINE_STEPS.map(name => {
+                    const step = pipelineMap[name]
+                    const status = step?.status ?? 'pending'
+                    return <div key={name} className="pipeline-row"><span className={`pipeline-icon ${status}`}>{stepIcon(status)}</span><div className="pipeline-main"><div><strong>{name}</strong><span className={`pipeline-status ${status}`}>{status}</span></div>{step?.result && <small>{step.result}</small>}{step?.error && <small className="pipeline-error">{friendlyError(step.error)}</small>}</div></div>
+                  })}</div> : <div className="dashboard-empty compact"><strong>No project selected</strong><p>Choose a repository to inspect its analysis progress.</p></div>}
+                </section>
+              </div>
             </div>
           )}
 
@@ -882,6 +1087,7 @@ export default function App() {
                     <div className="mt-1 break-all text-xs text-sky-400">{selected.repository_url}</div>
                   </div>
                   {analysis ? (
+                    <>
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                       <Pill label="Language" value={analysis.language} />
                       <Pill label="Framework" value={analysis.framework} />
@@ -892,6 +1098,7 @@ export default function App() {
                       <Pill label="Dockerfile" value={analysis.has_dockerfile ? 'Present' : 'Not found'} />
                       <Pill label="Security Score" value={analysis.security_score != null ? `${analysis.security_score}/100` : null} />
                     </div>
+                    </>
                   ) : (
                     <p className="text-sm text-zinc-500">Run analysis to see repository details.</p>
                   )}
@@ -900,6 +1107,48 @@ export default function App() {
                     <div className="rounded border border-sky-700/30 bg-sky-950/30 p-3 text-xs text-sky-300">
                       {String(extra.multiservice_notice)}
                     </div>
+                  )}
+
+                  {repositoryIntel?.architecture && (
+                    <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4">
+                      <SectionTitle>Architecture & dependencies</SectionTitle>
+                      <ArchitectureGraph graph={repositoryIntel.architecture} repositoryUrl={selected.repository_url} commitId={(extra.repository_snapshot as { commit_id?: string | null } | undefined)?.commit_id} />
+                      <div className="border-t border-zinc-100 pt-3">
+                        <div className="mb-2 flex items-center justify-between"><h3 className="text-xs font-bold text-zinc-900">Dependency vulnerability check</h3><span className="text-[10px] text-zinc-600">{repositoryIntel.vulnerability_analysis?.checked_at ? `Checked ${new Date(repositoryIntel.vulnerability_analysis.checked_at).toLocaleString()}` : 'Not checked'}</span></div>
+                        <p className="mb-2 text-[10px] text-zinc-700">{repositoryIntel.vulnerability_analysis?.message ?? 'Vulnerability information is not available.'}</p>
+                        {repositoryIntel.vulnerability_analysis?.status === 'available' && repositoryIntel.vulnerability_analysis.findings.length === 0 && <p className="text-xs font-medium text-emerald-800">No matching advisories were returned for the locked versions.</p>}
+                        {repositoryIntel.vulnerability_analysis?.findings.map((finding, index) => <div key={`${finding.id}-${finding.package}-${index}`} className="mb-2 rounded border border-red-200 bg-red-50 p-3">
+                          <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-zinc-950">{finding.package} {finding.installed_version}</span><span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-900">{finding.severity}</span><span className="font-mono text-[10px] text-zinc-800">{finding.id}</span></div>
+                          <p className="mt-1 text-[11px] leading-4 text-zinc-800">{finding.description}</p><p className="mt-1 text-[10px] text-zinc-700">Affected range: {finding.vulnerable_range}{finding.fixed_version ? ` · Fixed in ${finding.fixed_version}` : ''}</p>
+                          <div className="mt-1 flex flex-wrap gap-2">{finding.references.map(ref => <a key={ref} href={ref} target="_blank" rel="noreferrer" className="text-[10px] font-semibold text-violet-900 underline">Advisory reference</a>)}</div>
+                        </div>)}
+                        {repositoryIntel.vulnerability_analysis?.status !== 'available' && <p role="status" className="rounded bg-amber-50 p-2 text-[10px] text-amber-950">No vulnerability conclusion is available. Check connectivity and supported lockfiles, then rerun repository analysis.</p>}
+                        {repositoryIntel.outdated_dependencies && repositoryIntel.outdated_dependencies.length > 0 && <details className="mt-2"><summary className="cursor-pointer text-xs font-semibold text-zinc-900">Exact dependency pins differ from the resolved versions ({repositoryIntel.outdated_dependencies.length})</summary><ul className="mt-2 list-disc space-y-1 pl-5 text-[10px] text-zinc-800">{repositoryIntel.outdated_dependencies.map((item, index) => <li key={`${item.package}-${index}`}>{item.package}: declared {item.declared_version}, resolved {item.installed_version} · {item.manifest}</li>)}</ul></details>}
+                      </div>
+                    </section>
+                  )}
+
+                  {repositoryIntel?.quality_findings && repositoryIntel.quality_findings.length > 0 && (
+                    <section className="rounded-lg border border-zinc-200 bg-white p-4">
+                      <SectionTitle>Code quality · static evidence</SectionTitle>
+                      <div className="space-y-2">{repositoryIntel.quality_findings.slice(0, 40).map((finding, index) => <div key={`${finding.path}-${finding.line}-${index}`} className="rounded border border-zinc-200 p-3">
+                        <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-semibold text-zinc-950">{finding.title}</span><span className="rounded bg-violet-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-violet-950">{finding.priority}</span><a href={`${selected.repository_url.replace(/\.git$/, '').replace(/\/$/, '')}/blob/${(extra.repository_snapshot as { commit_id?: string } | undefined)?.commit_id || 'HEAD'}/${finding.path}#L${finding.line}`} target="_blank" rel="noreferrer" className="font-mono text-[10px] font-semibold text-violet-950 underline">{finding.path}:{finding.line}</a></div>
+                        <p className="mt-1 text-[10px] text-zinc-800">Verified measurement: {finding.evidence}</p><p className="mt-1 text-[10px] text-zinc-700">Suggestion: {finding.suggestion}</p>
+                      </div>)}</div>
+                    </section>
+                  )}
+
+                  {repositoryIntel?.impact_analysis && (
+                    <section className="rounded-lg border border-zinc-200 bg-white p-4">
+                      <SectionTitle>Change impact</SectionTitle>
+                      <p className="mb-2 text-[10px] text-zinc-700">{repositoryIntel.impact_analysis.evidence}</p>
+                      {repositoryIntel.impact_analysis.status === 'available' ? <>
+                        <div className="mb-2 flex flex-wrap gap-2 text-[10px] text-zinc-800"><span>{repositoryIntel.impact_analysis.changed_files.length} changed file(s)</span><span>·</span><span>{repositoryIntel.impact_analysis.affected_modules.length} affected module(s)</span></div>
+                        <ul className="mb-3 max-h-40 overflow-auto rounded bg-zinc-50 p-2 font-mono text-[10px] text-zinc-900">{repositoryIntel.impact_analysis.changed_files.map(path => <li key={path}>{path}</li>)}</ul>
+                        {repositoryIntel.impact_analysis.risks.map((risk, index) => <p key={index} className="mb-1 text-[10px] text-amber-950">{risk.category} · {risk.confidence}: {risk.message}</p>)}
+                        <p className="mt-2 text-[10px] text-zinc-800">Suggested validation: {repositoryIntel.impact_analysis.recommended_tests.join(', ')}</p>
+                      </> : <p className="rounded bg-zinc-50 p-2 text-[10px] text-zinc-700">Only the current repository snapshot is available for this project; no change impact is inferred.</p>}
+                    </section>
                   )}
 
                   {files.length > 0 && (
@@ -957,6 +1206,8 @@ export default function App() {
                       {askingQuestion ? 'Searching…' : 'Ask'}
                     </button>
                   </form>
+                  {askingQuestion && <div role="status" className="flex items-center gap-2 text-xs text-zinc-400"><span className="h-3 w-3 animate-spin rounded-full border-2 border-zinc-700 border-t-violet-400" />Searching…</div>}
+                  {assistantError && <div role="alert" className="rounded border border-red-900/60 bg-red-950/30 px-3 py-2 text-xs text-red-300">{friendlyError(assistantError)}</div>}
 
                   {/* Quick questions */}
                   <div className="flex flex-wrap gap-2">
@@ -976,6 +1227,8 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+
+                  {qaConversation.length > 1 && <div className="max-h-48 space-y-2 overflow-y-auto">{qaConversation.slice(0, -1).map((turn, index) => <details key={`${index}-${turn.question}`} className="rounded border border-zinc-200 bg-white p-3"><summary className="cursor-pointer text-xs font-semibold text-zinc-900">{turn.question}</summary><div className="mt-2 text-xs text-zinc-800"><FormattedText text={turn.answer} /></div><div className="mt-2 flex flex-wrap gap-2">{turn.sources.map(source => <a key={`${source.path}-${source.line_start}`} href={`${selected.repository_url.replace(/\.git$/, '').replace(/\/$/, '')}/blob/${(extra.repository_snapshot as { commit_id?: string } | undefined)?.commit_id || 'HEAD'}/${source.path}#L${source.line_start}`} target="_blank" rel="noreferrer" className="font-mono text-[10px] text-violet-900 underline">{source.path}:{source.line_start}</a>)}</div></details>)}</div>}
 
                   {qaResult && (
                     <div className="flex flex-1 gap-4 overflow-hidden">
@@ -1125,10 +1378,22 @@ export default function App() {
                     )
                   })}
 
-                  {selected.status === 'staging_healthy' && deploymentTarget === systemStatus?.deployment_target && (
+                  {selected.status === 'staging_healthy' && deploymentTarget === systemStatus?.deployment_target && !latestApproval && (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
                       <div><div className="text-sm font-semibold text-sky-200">Staging is ready for review</div><p className="mt-1 text-xs text-zinc-400">Send this release to the manager approval inbox. Production will remain gated until a manager decides.</p></div>
                       <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Sending request…' : 'Request manager approval'}</button>
+                    </div>
+                  )}
+                  {selected.status === 'staging_healthy' && latestApproval?.status === 'Approved' && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-violet-800/40 bg-violet-950/20 p-4">
+                      <div><div className="text-sm font-semibold text-violet-200">Manager approved this release</div><p className="mt-1 text-xs text-zinc-400">Production has not started. Review the approved staging image, then initiate promotion when ready.</p></div>
+                      <button onClick={onInitiateProduction} disabled={deployingProd} className="rounded bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-600 disabled:opacity-50">{deployingProd ? 'Starting production…' : 'Initiate production'}</button>
+                    </div>
+                  )}
+                  {latestApproval && ['Production Deploying', 'Production Healthy', 'Failed', 'Rolled Back'].includes(latestApproval.status) && (
+                    <div className="rounded border border-zinc-700 bg-zinc-900/60 px-4 py-3 text-xs">
+                      <span className="font-semibold text-zinc-100">Release status: {latestApproval.status}</span>
+                      {latestApproval.status === 'Production Deploying' && <span className="ml-2 text-zinc-400">Production rollout is in progress.</span>}
                     </div>
                   )}
 
@@ -1183,13 +1448,13 @@ export default function App() {
 
                   {/* Deploy controls */}
                   <div className="flex flex-wrap gap-3 items-center">
-                    <button
+                    {!stagingForCurrentAnalysis && <button
                       onClick={onDeployStaging}
-                      disabled={deploying || cancelingStaging || busy || files.length === 0 || selected.status === 'deploying' || selected.status === 'staging_cancel_requested'}
+                      disabled={deploying || cancelingStaging || busy || files.length === 0 || stagingIsActive}
                       className="rounded bg-sky-700 px-4 py-2 text-xs font-medium text-white hover:bg-sky-600 disabled:opacity-50 transition-colors"
                     >
                       {deploying ? 'Deploying Staging…' : 'Deploy Staging'}
-                    </button>
+                    </button>}
                     {stagingIsActive && (
                       <button
                         onClick={onCancelStaging}
@@ -1218,13 +1483,7 @@ export default function App() {
                   </div>
 
                   {stagingIsActive && (
-                    <div className="rounded border border-sky-800/50 bg-sky-950/20 p-4 text-xs">
-                      <div className="mb-2 flex items-center justify-between gap-3">
-                        <span className="font-medium text-sky-200">{selected.status === 'staging_cancel_requested' ? 'Canceling staging deployment' : 'Remote staging deployment'}</span>
-                        <span className="font-mono text-sky-400">{latestDeployment?.status ?? 'RUNNING'}</span>
-                      </div>
-                      <p className="mt-2 text-[11px] text-sky-300/80">{selected.status === 'staging_cancel_requested' && stagingPhase === 'Cleaning up staging resources' ? stagingPhase : selected.status === 'staging_cancel_requested' ? 'Stopping the active staging operation…' : stagingPhase}</p>
-                    </div>
+                    <StagingProgress status={latestStagingDeployment?.status ?? 'RUNNING'} phase={selected.status === 'staging_cancel_requested' ? 'Stopping the active staging operation…' : stagingPhase} logs={(latestStagingDeployment?.details as { logs?: Array<{ time?: string; message?: string }> } | null)?.logs ?? []} />
                   )}
 
                   {deployments.length > 0 && (
@@ -1412,20 +1671,20 @@ export default function App() {
                   {/* Failure analysis */}
                   {failureAnalysis && (
                     <div className="rounded border border-orange-700/30 bg-orange-950/20 p-4 text-xs">
-                      <div className="text-[10px] uppercase tracking-widest text-orange-500 mb-2">Failure Analysis</div>
+                      <div className="text-[10px] uppercase tracking-widest text-orange-900 mb-2">Failure explanation · {String(failureAnalysis.source ?? 'worker output')}</div>
                       {failureAnalysis.repository_status === 'incompatible_or_faulty' && (
                         <div className="mb-2 rounded border border-red-700/40 bg-red-950/30 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-red-300">
                           Repository incompatible or incomplete
                         </div>
                       )}
                       <FormattedText text={String(failureAnalysis.likely_cause ?? 'No analysis')} />
-                      {Boolean(failureAnalysis.suggested_fix) && (
-                        <p className="mt-2 text-orange-300/70">→ {String(failureAnalysis.suggested_fix)}</p>
+                      {Boolean(failureAnalysis.recommended_action || failureAnalysis.suggested_fix) && (
+                        <p className="mt-2 text-zinc-800">Recommended action{failureAnalysis.suggestion_only ? ' · AI suggestion' : ''}: {String(failureAnalysis.recommended_action ?? failureAnalysis.suggested_fix)}</p>
                       )}
-                      {Boolean(failureAnalysis.details) && (
+                      {Boolean(failureAnalysis.details || failureAnalysis.evidence) && (
                         <details className="mt-3 rounded border border-zinc-800 bg-zinc-950/70 p-2">
-                          <summary className="cursor-pointer text-zinc-400">Show staging error details</summary>
-                          <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-zinc-400">{String(failureAnalysis.details)}</pre>
+                          <summary className="cursor-pointer text-zinc-800">Show original worker evidence</summary>
+                          <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-zinc-800">{String(failureAnalysis.evidence ?? failureAnalysis.details)}</pre>
                         </details>
                       )}
                     </div>
@@ -1469,6 +1728,19 @@ export default function App() {
 
         </main>
       </div>
+      {showDeleteProject && selected && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onMouseDown={event => { if (event.target === event.currentTarget && !deletingProject) setShowDeleteProject(false) }}>
+          <section role="dialog" aria-modal="true" aria-labelledby="delete-project-title" className="w-full max-w-md rounded-xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl">
+            <h2 id="delete-project-title" className="text-base font-semibold text-zinc-100">Delete {selected.repository_name}?</h2>
+            <p className="mt-2 text-sm leading-6 text-zinc-400">This permanently removes the project and its analysis, generated files, pipeline steps, and deployment history. First clear its workspace and undeploy resources. Approval audit history is retained and may block deletion.</p>
+            {projectDeleteResult && <p role={projectDeleteSucceeded ? 'status' : 'alert'} className={`mt-3 rounded border px-3 py-2 text-xs ${projectDeleteSucceeded ? 'border-emerald-800 bg-emerald-950/30 text-emerald-300' : 'border-red-900/60 bg-red-950/30 text-red-300'}`}>{projectDeleteResult}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button disabled={deletingProject} onClick={() => { if (projectDeleteSucceeded) { setSelected(null); setAnalysis(null); setFiles([]); setDeployments([]) } setShowDeleteProject(false) }} className="rounded border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">{projectDeleteSucceeded ? 'Done' : 'No, cancel'}</button>
+              {!projectDeleteSucceeded && <button disabled={deletingProject} onClick={() => void onConfirmDeleteProject()} className="rounded bg-red-700 px-3 py-2 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50">{deletingProject ? 'Deleting…' : 'Yes, delete project'}</button>}
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   )
 }

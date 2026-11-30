@@ -97,42 +97,7 @@ CONSTRAINTS:
 - Avoid rambling introductory filler or repeating entire command scripts.
 """.strip()
 
-# ─── 4. Test Generation ─────────────────────────────────────────────────────
-
-TEST_GENERATION_PROMPT = """
-You are a test engineer generating minimal smoke tests for a web application.
-
-TASK:
-Generate a small set of safe, read-only HTTP tests for the detected
-routes and entry points below.
-
-DETECTED ROUTES:
-{routes}
-
-APPLICATION MODULE:
-{app_module}
-
-FRAMEWORK:
-{framework}
-
-CONSTRAINTS:
-- Generate at most 5 test functions.
-- Use the application's own TestClient (FastAPI) or test client (Flask).
-- Test only safe HTTP methods (GET, HEAD, OPTIONS) unless the route is
-  clearly idempotent.
-- Do NOT test routes requiring authentication unless a public health
-  or status endpoint is available.
-- Parameterise path variables with safe dummy values (e.g. item_id=1).
-- Each test should assert that the response status code is < 500.
-- Include a brief docstring explaining what each test verifies.
-- Import the application object from the correct module path.
-
-OUTPUT FORMAT:
-Return ONLY valid Python code.  No markdown fences.  No explanatory text
-outside of code comments.
-""".strip()
-
-# ─── 5. Test Failure Explanation ─────────────────────────────────────────────
+# ─── 4. Test Failure Explanation ─────────────────────────────────────────────
 
 TEST_FAILURE_PROMPT = """
 You are a debugging assistant analysing test execution results.

@@ -52,6 +52,28 @@ def _get_project(project_id: int, db: Session) -> Project:
     return project
 
 
+def _reconcile_stale_staging_cancellation(project: Project, db: Session) -> bool:
+    """Clear a remote cancel flag only when persisted remote jobs are terminal."""
+    if project.status != "staging_cancel_requested":
+        return False
+    active = db.query(Deployment.id).filter(
+        Deployment.project_id == project.id,
+        Deployment.deployment_type.in_(["remote_staging", "remote_cleanup"]),
+        Deployment.status.in_(["QUEUED", "RUNNING", "BUILDING", "DEPLOYING", "VERIFYING"]),
+    ).first()
+    if active:
+        return False
+    has_successful_staging = db.query(Deployment.id).filter(
+        Deployment.project_id == project.id,
+        Deployment.deployment_type == "remote_staging",
+        Deployment.status == "SUCCEEDED",
+    ).first() is not None
+    project.status = "staging_healthy" if has_successful_staging else "ready"
+    upsert_step(db, project.id, "Staging", "warning",
+                result="Previous cancellation finished; the project is ready for another staging attempt.")
+    return True
+
+
 def _fail(step: str, message: str, details: str | None = None, status_code: int = 400):
     return JSONResponse(
         status_code=status_code,
@@ -191,6 +213,7 @@ def _bg_deploy_staging(project_id: int, namespace: str | None = None, target: st
                 namespace,
                 msg,
             )
+            failure_analysis.update({"source": "AI-assisted suggestion", "suggestion_only": True, "evidence": msg[:4000]})
             project.status = "staging_failed"
             failed_deployment = Deployment(
                     project_id=project_id,
@@ -303,6 +326,7 @@ def _bg_deploy_production(project_id: int, approval_id: int):
                 settings.k8s_namespace,
                 msg,
             )
+            failure_analysis.update({"source": "AI-assisted suggestion", "suggestion_only": True, "evidence": msg[:4000]})
             project.status = "production_failed"
             failed_deployment = Deployment(
                     project_id=project_id,
@@ -324,10 +348,30 @@ def _bg_deploy_production(project_id: int, approval_id: int):
         db.close()
 
 
-def queue_remote_production(db: Session, approval: ReleaseApproval) -> Deployment:
-    """Persist an approved production promotion for the authenticated EC2 worker."""
+def validate_remote_production_candidate(db: Session, approval: ReleaseApproval) -> tuple[Deployment, str, str]:
+    """Validate the staged artifact before persisting an approval decision."""
     if not settings.remote_worker_url or not settings.remote_worker_token:
         raise HTTPException(status_code=503, detail="Remote production rollout requires the EC2 worker URL and token")
+    project = db.get(Project, approval.project_id)
+    staging = db.get(Deployment, approval.staging_deployment_id) if approval.staging_deployment_id else None
+    if project is None or staging is None or staging.project_id != approval.project_id:
+        raise HTTPException(status_code=409, detail="The approved release project or staging deployment is missing")
+    from app.services.release_approvals import staging_verification
+    verified, reason, _ = staging_verification(db, staging)
+    if not verified:
+        raise HTTPException(status_code=409, detail=f"Production gate revalidation failed: {reason}")
+    staging_details = staging.details if isinstance(staging.details, dict) else {}
+    staging_result = staging_details.get("result") if isinstance(staging_details.get("result"), dict) else {}
+    staged_image = staging_details.get("image") or staging_result.get("image")
+    from app.agents.kubernetes_agent import sanitize_name
+    expected_image_prefix = f"deploymind/{sanitize_name(project.repository_name)}:"
+    if not isinstance(staged_image, str) or not staged_image.startswith(expected_image_prefix) or not staging_result.get("commit_id"):
+        raise HTTPException(status_code=409, detail="This staging record has no pinned image and source commit. Run staging with the current EC2 worker before approving production.")
+    return staging, staged_image, str(staging_result["commit_id"])
+
+
+def queue_remote_production(db: Session, approval: ReleaseApproval) -> Deployment:
+    """Persist an approved production promotion for the authenticated EC2 worker."""
     if approval.status != "Production Deploying" or approval.decision != "approved":
         raise HTTPException(status_code=409, detail="Production rollout requires a recorded approval")
     active = db.query(Deployment).filter(
@@ -337,20 +381,15 @@ def queue_remote_production(db: Session, approval: ReleaseApproval) -> Deploymen
     ).all()
     if any((row.details or {}).get("approval_id") == approval.id for row in active):
         raise HTTPException(status_code=409, detail="A production rollout is already queued for this approval")
+    staging, staged_image, staged_commit_id = validate_remote_production_candidate(db, approval)
     project = db.get(Project, approval.project_id)
-    staging = db.get(Deployment, approval.staging_deployment_id) if approval.staging_deployment_id else None
-    if project is None or staging is None or staging.project_id != approval.project_id:
-        raise HTTPException(status_code=409, detail="The approved release project or staging deployment is missing")
-    from app.services.release_approvals import staging_verification
-    verified, reason, _ = staging_verification(db, staging)
-    if not verified:
-        raise HTTPException(status_code=409, detail=f"Production gate revalidation failed: {reason}")
     job = Deployment(
         project_id=project.id, environment="production", version="green", status="QUEUED",
         deployment_type="remote_production",
         details={
             "target": "aws-ec2-k3s", "namespace": settings.k8s_namespace,
             "approval_id": approval.id, "source_staging_deployment_id": staging.id,
+            "staging_image": staged_image, "staging_commit_id": staged_commit_id,
             "logs": [{"time": datetime.now(timezone.utc).isoformat(), "message": "Approved production promotion queued for the EC2 worker"}],
             "worker_payload": {"operation": "production", "project_id": project.id,
                                "approval_id": approval.id, "source_staging_deployment_id": staging.id},
@@ -371,6 +410,8 @@ def deploy_staging(
     db: Session = Depends(get_db),
 ):
     project = _get_project(project_id, db)
+    if _reconcile_stale_staging_cancellation(project, db):
+        db.commit()
     if project.status in {"deploying", "staging_cancel_requested"}:
         raise HTTPException(status_code=409, detail="A staging operation is already active for this project")
     analysis = db.query(Analysis).filter(Analysis.project_id == project_id).first()
@@ -480,6 +521,9 @@ def cancel_staging(project_id: int, db: Session = Depends(get_db)):
 @router.post("/{project_id}/deploy/production", status_code=202)
 def deploy_production(project_id: int, requester_identity: str | None = Header(default=None, alias="X-Requester-Identity"), db: Session = Depends(get_db)):
     project = _get_project(project_id, db)
+    from app.services.release_approvals import expire_pending_approvals
+    if expire_pending_approvals(db):
+        db.commit()
     if not db.query(Analysis).filter(Analysis.project_id == project_id).first():
         return _fail("production", "Run analysis before deploying")
     staging = db.query(Deployment).filter(
@@ -494,6 +538,12 @@ def deploy_production(project_id: int, requester_identity: str | None = Header(d
         approval, created = request_release_approval(db, project, staging, requester_identity)
         project.status = "release_awaiting_approval"
         upsert_step(db, project_id, "Production", "pending", result="Awaiting release approval")
+        if created:
+            from app.services.notifications import create_notification
+            create_notification(db, event_key=f"approval:{approval.id}:requested", notification_type="approval_requested",
+                                title="Release approval requested",
+                                message=f"{project.repository_name} is ready for manager review.",
+                                project_id=project.id, deployment_id=staging.id, approval_id=approval.id)
         db.commit()
     except ValueError as exc:
         db.rollback()
@@ -501,6 +551,52 @@ def deploy_production(project_id: int, requester_identity: str | None = Header(d
     db.refresh(approval)
     return {"status": approval.status, "approval_id": approval.id, "created": created,
             "message": "Release approval request submitted; no production deployment was started"}
+
+
+@router.post("/{project_id}/deploy/production/initiate", status_code=202)
+def initiate_production(project_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Begin rollout only after a persisted manager approval for the latest release."""
+    project = _get_project(project_id, db)
+    db.flush()
+    approval = db.query(ReleaseApproval).filter(
+        ReleaseApproval.project_id == project_id,
+        ReleaseApproval.status == "Approved",
+        ReleaseApproval.decision == "approved",
+    ).order_by(ReleaseApproval.id.desc()).with_for_update().first()
+    if approval is None:
+        raise HTTPException(status_code=409, detail="A manager-approved release is required before production can start")
+    if approval.comments and approval.comments.startswith("[DEMO MODE]"):
+        raise HTTPException(status_code=409, detail="Demo approvals cannot initiate a production deployment")
+    if approval.production_deployment_id:
+        existing = db.get(Deployment, approval.production_deployment_id)
+        if existing and existing.status not in {"FAILED", "CANCELLED"}:
+            raise HTTPException(status_code=409, detail="Production rollout has already been initiated for this approval")
+    if settings.deployment_target == "remote" and (not settings.remote_worker_url or not settings.remote_worker_token):
+        raise HTTPException(status_code=503, detail="Remote production rollout requires the EC2 worker URL and token")
+    if settings.deployment_target == "remote":
+        validate_remote_production_candidate(db, approval)
+    transition_release(db, approval, "Production Deploying", event_type="production_deployment_queued",
+                       comments="Production promotion initiated after manager approval.",
+                       details={"staging_deployment_id": approval.staging_deployment_id})
+    project.status = "production_deploying"
+    upsert_step(db, project_id, "Production", "running", result="Approved production promotion is starting")
+    if settings.deployment_target == "remote":
+        job = queue_remote_production(db, approval)
+        deployment_id = job.id
+        message = "Production promotion queued for the EC2 worker."
+    else:
+        deployment_id = None
+        background_tasks.add_task(_bg_deploy_production, project_id, approval.id)
+        message = "Production promotion started."
+    from app.services.notifications import create_notification
+    create_notification(db, event_key=f"approval:{approval.id}:production-initiated",
+                        notification_type="production_queued", title="Production rollout started",
+                        message=f"{project.repository_name} is being promoted to production.",
+                        severity="info", project_id=project_id, deployment_id=deployment_id,
+                        approval_id=approval.id)
+    db.commit()
+    return {"status": "Production Deploying", "approval_id": approval.id,
+            "deployment_id": deployment_id, "message": message}
 
 
 
@@ -721,6 +817,8 @@ def disable_autoscaling(project_id: int, deployment_id: int, db: Session = Depen
 @router.post("/{project_id}/deployments/{deployment_id}/cleanup", status_code=202)
 def cleanup_remote_deployment(project_id: int, deployment_id: int, db: Session = Depends(get_db)):
     project = _get_project(project_id, db)
+    if _reconcile_stale_staging_cancellation(project, db):
+        db.commit()
     deployment = db.get(Deployment, deployment_id)
     if deployment is None or deployment.project_id != project_id:
         raise HTTPException(status_code=404, detail="Deployment not found")

@@ -52,9 +52,6 @@ $qaBody = @{
 $qaResponse = Invoke-RestMethod -Uri "http://localhost:8000/projects/$projectId/qa" -Method Post -Body $qaBody -ContentType "application/json"
 Write-Host "Q&A Answer: $($qaResponse.answer)" -ForegroundColor Cyan
 
-Write-Host "Running AI tests generation..." -ForegroundColor Green
-Invoke-RestMethod -Uri "http://localhost:8000/projects/$projectId/tests" -Method Post
-
 Write-Host "Deploying to staging environment..." -ForegroundColor Green
 Invoke-RestMethod -Uri "http://localhost:8000/projects/$projectId/deploy" -Method Post
 

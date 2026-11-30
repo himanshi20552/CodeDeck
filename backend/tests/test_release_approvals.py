@@ -9,8 +9,8 @@ from sqlalchemy.pool import StaticPool
 from app.api import analysis as analysis_api, approvals, deployments, projects
 from app.core.config import settings
 from app.db.database import Base
-from app.db.models import Analysis, Deployment, GeneratedFile, Project, ReleaseApproval, ReleaseApprovalEvent
-from app.services.release_approvals import decide_release, request_release_approval
+from app.db.models import Analysis, Deployment, GeneratedFile, Notification, Project, ReleaseApproval, ReleaseApprovalEvent
+from app.services.release_approvals import decide_release, expire_pending_approvals, request_release_approval
 from app.api import worker as worker_api
 
 
@@ -53,12 +53,28 @@ def test_approval_decisions_are_single_and_audited_unverified():
     approval, created = request_release_approval(db, project, staging, "release requester")
     assert not created
     decided = decide_release(db, approval.id, decision="approved", approver_identity="manager@example.test", comments="Reviewed")
-    assert decided.status == "Production Deploying" and decided.decision == "approved"
+    assert decided.status == "Approved" and decided.decision == "approved"
     assert decided.approver_identity_verified is False
     db.flush()
-    assert [event.to_status for event in db.query(ReleaseApprovalEvent).filter_by(approval_id=approval.id).all()] == ["Draft", "Staging", "Verification Pending", "Awaiting Approval", "Approved", "Production Deploying"]
+    assert [event.to_status for event in db.query(ReleaseApprovalEvent).filter_by(approval_id=approval.id).all()] == ["Draft", "Staging", "Verification Pending", "Awaiting Approval", "Approved"]
     with pytest.raises(ValueError, match="already completed"):
         decide_release(db, approval.id, decision="rejected", approver_identity="another manager")
+    db.close()
+
+
+def test_expired_pending_approval_cannot_be_decided_or_queued():
+    from datetime import timedelta
+    from app.services.release_approvals import now_utc
+    db = Session(); project, staging = release_fixture(db)
+    approval, _ = request_release_approval(db, project, staging, "developer")
+    approval.requested_at = now_utc() - timedelta(days=8)
+    db.commit()
+    assert expire_pending_approvals(db) == 1
+    db.commit()
+    assert approval.status == "Expired"
+    with pytest.raises(ValueError, match="already completed"):
+        decide_release(db, approval.id, decision="approved", approver_identity="manager")
+    assert db.query(Deployment).filter(Deployment.project_id == project.id, Deployment.deployment_type == "remote_production").count() == 0
     db.close()
 
 
@@ -112,6 +128,7 @@ def test_demo_approval_is_audited_without_starting_production(monkeypatch):
     db.commit()
     approval, _ = request_release_approval(db, project, staging, "developer")
     db.commit()
+    db.commit()
     assert approvals._approval_detail(db, approval)["demo_mode"] is True
     pending = approvals.list_pending_approvals(None, db)
     assert pending["mode"] == "demo" and pending["count"] == 1
@@ -164,6 +181,9 @@ def test_remote_staging_can_be_submitted_for_approval_without_promotion(monkeypa
     approval = db.get(ReleaseApproval, response["approval_id"])
     assert approval.staging_deployment_id == staging.id
     assert approval.status == "Awaiting Approval"
+    notice = db.query(Notification).filter_by(event_key=f"approval:{approval.id}:requested").one()
+    assert notice.notification_type == "approval_requested"
+    assert notice.project_id == project.id and notice.approval_id == approval.id
     assert db.query(Deployment).filter(Deployment.project_id == project.id,
                                        Deployment.environment == "production").count() == 0
 
@@ -270,6 +290,8 @@ def test_approved_release_runs_only_after_persisted_decision_and_completes(monke
     db = Session(); project, staging = release_fixture(db)
     approval, _ = request_release_approval(db, project, staging, None)
     decide_release(db, approval.id, decision="approved", approver_identity="manager")
+    from app.services.release_approvals import transition_release
+    transition_release(db, approval, "Production Deploying", event_type="production_deployment_queued")
     db.query(Analysis).filter_by(project_id=project.id).update({"analysis_result": {"repository_snapshot": {"branch": "main"}}})
     db.commit()
     class Result:
@@ -288,6 +310,8 @@ def test_partial_production_failure_is_audited(monkeypatch):
     db = Session(); project, staging = release_fixture(db)
     approval, _ = request_release_approval(db, project, staging, None)
     decide_release(db, approval.id, decision="approved", approver_identity="manager")
+    from app.services.release_approvals import transition_release
+    transition_release(db, approval, "Production Deploying", event_type="production_deployment_queued")
     class Result:
         def model_dump(self): return {"namespace": "demo", "app_name": "demo", "smoke": {"status": "passed"}}
     monkeypatch.setattr(deployments, "SessionLocal", lambda: db)
@@ -304,6 +328,7 @@ def test_backend_token_required_for_manager_api_and_identity_is_not_verified(mon
     db = Session(); project, staging = release_fixture(db)
     approval, _ = request_release_approval(db, project, staging, None); db.commit()
     monkeypatch.setattr(settings, "release_approval_token", "secret-token")
+    monkeypatch.setattr(settings, "release_approval_demo_mode", False)
     monkeypatch.setattr(settings, "deployment_target", "local")
     with pytest.raises(HTTPException) as missing:
         approvals.get_approval(approval.id, None, db)
@@ -324,15 +349,80 @@ def test_normal_remote_approval_cannot_promote_to_production(monkeypatch):
     staging.details = {"namespace": "demo-stage", "smoke": {"status": "passed"}}
     db.commit()
     approval, _ = request_release_approval(db, project, staging, "developer")
+    db.commit()
     monkeypatch.setattr(settings, "release_approval_demo_mode", False)
     monkeypatch.setattr(settings, "release_approval_token", "configured-token")
     monkeypatch.setattr(settings, "deployment_target", "remote")
+    monkeypatch.setattr(settings, "remote_worker_url", "https://worker.test")
+    monkeypatch.setattr(settings, "remote_worker_token", "worker-test-token")
     with pytest.raises(HTTPException) as error:
         approvals._decision(approval.id, "approved", approvals.DecisionRequest(),
                             __import__("fastapi").BackgroundTasks(), "Bearer configured-token", "manager", db)
-    assert error.value.status_code == 501
+    assert error.value.status_code == 409
+    assert "pinned image and source commit" in error.value.detail
+    db.refresh(approval)
     assert approval.status == "Awaiting Approval"
     assert db.query(Deployment).filter(Deployment.project_id == project.id, Deployment.environment == "production").count() == 0
+    db.close()
+
+
+def test_remote_approval_queues_only_the_verified_staging_artifact(monkeypatch):
+    db = Session()
+    project, staging = release_fixture(db)
+    staging.deployment_type = "remote_staging"
+    staging.status = "SUCCEEDED"
+    staging.details = {
+        "namespace": "demo-stage",
+        "image": "deploymind/demo:d42",
+        "result": {"commit_id": "abc123", "branch": "main", "image": "deploymind/demo:d42"},
+        "smoke": {"status": "passed"},
+    }
+    db.commit()
+    approval, _ = request_release_approval(db, project, staging, "developer")
+    db.commit()
+    monkeypatch.setattr(settings, "remote_worker_url", "https://worker.test")
+    monkeypatch.setattr(settings, "remote_worker_token", "worker-test-token")
+    decision = decide_release(db, approval.id, decision="approved", approver_identity="manager")
+    assert decision.status == "Approved"
+
+    from fastapi import BackgroundTasks
+    result = deployments.initiate_production(project.id, BackgroundTasks(), db)
+    db.refresh(decision)
+    assert result["status"] == "Production Deploying"
+    assert decision.status == "Production Deploying"
+
+    job = db.get(Deployment, result["deployment_id"])
+    assert job.status == "QUEUED"
+    assert job.details["staging_image"] == "deploymind/demo:d42"
+    assert job.details["staging_commit_id"] == "abc123"
+    assert decision.production_deployment_id == job.id
+    with pytest.raises(HTTPException) as error:
+        deployments.queue_remote_production(db, decision)
+    assert error.value.status_code == 409
+    assert db.query(Deployment).filter(Deployment.project_id == project.id,
+                                       Deployment.deployment_type == "remote_production").count() == 1
+    db.close()
+
+
+def test_stale_staging_cancellation_is_reconciled_only_after_remote_jobs_finish():
+    db = Session()
+    project, staging = release_fixture(db)
+    project.status = "staging_cancel_requested"
+    staging.deployment_type = "remote_staging"
+    staging.status = "FAILED"
+    db.add(Deployment(project_id=project.id, environment="staging", version="blue", status="FAILED",
+                      deployment_type="remote_cleanup", details={"namespace": "demo-stage"}))
+    db.commit()
+    assert deployments._reconcile_stale_staging_cancellation(project, db) is True
+    assert project.status == "ready"
+    db.flush()
+
+    project.status = "staging_cancel_requested"
+    db.add(Deployment(project_id=project.id, environment="staging", version="blue", status="QUEUED",
+                      deployment_type="remote_cleanup", details={"namespace": "demo-stage"}))
+    db.flush()
+    assert deployments._reconcile_stale_staging_cancellation(project, db) is False
+    assert project.status == "staging_cancel_requested"
     db.close()
 
 

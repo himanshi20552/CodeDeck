@@ -1,4 +1,5 @@
 import logging
+import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -22,7 +23,8 @@ def _which(cmd: str) -> bool:
 
 def _cmd_ok(args: list[str], timeout: int = 8) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        env = {**os.environ, "KUBERC": "off"} if args and args[0] == "kubectl" else None
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
         ok = proc.returncode == 0
         out = (proc.stdout or proc.stderr or "").strip()[:300]
         return ok, out

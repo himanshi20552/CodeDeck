@@ -118,6 +118,24 @@ export type MonitoringDashboard = {
 
 export type GeneratedFile = { filename: string; content: string };
 
+export type NotificationItem = {
+  id: number; type: string; severity: string; title: string; message: string;
+  project_id: number | null; deployment_id: number | null; approval_id: number | null;
+  created_at: string | null; read_at: string | null;
+};
+
+export async function getNotifications(): Promise<{ items: NotificationItem[]; unread_count: number }> {
+  return request('/api/notifications?limit=60');
+}
+
+export async function markNotificationRead(id: number): Promise<NotificationItem> {
+  return request(`/api/notifications/${id}/read`, { method: 'POST' });
+}
+
+export async function markAllNotificationsRead(): Promise<{ marked_read: number }> {
+  return request('/api/notifications/read-all', { method: 'POST' });
+}
+
 export type SearchSource = {
   path: string;
   snippet: string;
@@ -178,31 +196,6 @@ export type Evaluation = {
   results: EvaluationItem[];
 };
 
-export type GeneratedTestCase = { name: string; rationale: string; path: string; code: string };
-
-export type TestInference = {
-  name: string;
-  target: string;
-  inference: string;
-};
-
-export type GeneratedTestRun = {
-  status: string;
-  message: string;
-  command: string | null;
-  generated_tests: GeneratedTestCase[];
-  stdout: string;
-  stderr: string;
-  failure_analysis: {
-    failure?: string;
-    likely_cause?: string;
-    suggested_fix?: string;
-    category?: string;
-    evidence?: string[];
-  } | null;
-  test_inferences?: TestInference[];
-};
-
 export type Deployment = {
   id: number;
   environment: string;
@@ -211,6 +204,12 @@ export type Deployment = {
   deployment_type: string;
   details: Record<string, unknown> | null;
   created_at: string;
+};
+
+export type ApprovalSummary = {
+  id: number; project_id: number; status: string; decision: string | null;
+  comments: string | null; requested_at: string | null; decision_timestamp: string | null;
+  demo_mode?: boolean;
 };
 
 export type AutoscalingConfiguration = {
@@ -276,16 +275,18 @@ export const getMonitoringDashboard = (filters: { project_id?: number | null; de
   return request<MonitoringDashboard>(`/api/monitoring${query ? `?${query}` : ''}`);
 };
 export const getFiles = (id: number) => request<GeneratedFile[]>(`/api/projects/${id}/files`);
-export const askRepositoryQuestion = async (id: number, question: string, onProgress?: (message: string) => void): Promise<RepositoryAnswer> => {
-  const response = await request<RepositoryAnswer | { status: string; job_id: number; message: string }>(`/api/projects/${id}/qa`, { method: 'POST', body: JSON.stringify({ question }) });
+export const askRepositoryQuestion = async (id: number, question: string, onProgress?: (message: string) => void,
+  conversation: { question: string; answer: string }[] = []): Promise<RepositoryAnswer> => {
+  const response = await request<RepositoryAnswer | { status: string; job_id: number; message: string }>(`/api/projects/${id}/qa`, { method: 'POST', body: JSON.stringify({ question, conversation: conversation.slice(-6) }) });
   if ('answer' in response) return response;
   return waitForWorkerJob<RepositoryAnswer>(id, response.job_id, onProgress);
 };
 export const getEvaluation = (id: number) => request<Evaluation>(`/api/projects/${id}/evaluation`);
-export const runAiTests = (id: number) => request<GeneratedTestRun>(`/api/projects/${id}/ai-tests`, { method: 'POST' });
 export const deployStaging = (id: number, target = 'remote') => request<{ status: string; message: string; deployment_id?: number }>(`/api/projects/${id}/deploy/staging`, { method: 'POST', body: JSON.stringify({ target }) });
 export const cancelStaging = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/staging/cancel`, { method: 'POST' });
 export const deployProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/production`, { method: 'POST' });
+export const initiateProduction = (id: number) => request<{ status: string; message: string; deployment_id?: number }>(`/api/projects/${id}/deploy/production/initiate`, { method: 'POST' });
+export const listApprovalHistory = (id: number) => request<{ items: ApprovalSummary[]; count: number }>(`/api/approvals/history?project_id=${id}&limit=50`);
 export const approveProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/production/approve`, { method: 'POST' });
 export const rollbackProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/rollback`, { method: 'POST' });
 export const listDeployments = (id: number) => request<Deployment[]>(`/api/projects/${id}/deployments`);

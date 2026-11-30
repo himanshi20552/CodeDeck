@@ -17,13 +17,34 @@ From this directory:
 npm install
 ```
 
-Copy `.env.example` to `.env` and set `EXPO_PUBLIC_API_BASE_URL` to the reachable FastAPI origin (no `/api` suffix). Then start Expo:
+Copy `.env.example` to `.env` and set `EXPO_PUBLIC_API_BASE_URL` to the reachable FastAPI origin (no `/api` suffix). On a physical phone, start with Expo's tunnel so the phone does not need a direct connection to Metro on the computer's Wi-Fi network:
 
 ```sh
-npm start
+npm run start:tunnel
 ```
 
-Choose Android or iOS from Expo CLI, or run `npm run android` / `npm run ios`. The backend must be running and reachable from the selected device. Restart Expo after changing the environment file.
+Do not add `ngrok` after `--tunnel`; the tunnel flag stands alone. The phone and computer both need internet access. For the faster LAN connection, use `npm start` while both devices are on the same Wi-Fi network. Choose Android or iOS from Expo CLI, or run `npm run android` / `npm run ios`. The backend must be running and reachable from the selected device. Restart Expo after changing the environment file.
+
+This project currently requires Node.js 22.13 or newer. With NVM for Windows, install and select a supported version before starting:
+
+```powershell
+nvm install 22.13.1
+nvm use 22.13.1
+node --version
+npm install
+npm run start:tunnel
+```
+
+If `node --version` still reports an older system installation after `nvm use`, prepend the installed NVM version for this PowerShell session and retry:
+
+```powershell
+$nodeHome = "$env:LOCALAPPDATA\nvm\v22.13.1"
+$env:Path = "$nodeHome;$env:Path"
+node --version
+npm run start:tunnel
+```
+
+If Metro reports that port 8081 is already in use, stop the older Expo process before scanning its QR code; otherwise Expo may use a second port and a stale QR code can point at the other server.
 
 Run the TypeScript check with `npm run typecheck`.
 

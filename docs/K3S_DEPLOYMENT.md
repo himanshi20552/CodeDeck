@@ -14,7 +14,7 @@ K3s installs Traefik by default. When `K3S_INGRESS_DOMAIN` is configured, the wo
 - K3s node unavailable: on EC2 run `sudo systemctl status k3s` and `sudo k3s kubectl get nodes`.
 - Docker unavailable: run `docker info` as the worker service account and check daemon permissions.
 - Image import fails: confirm worker permission for `k3s ctr`, disk space, and that the imported image tag matches the Deployment image.
-- Rollout fails: inspect the persisted worker logs, then `sudo k3s kubectl describe pods -n <namespace>` and `sudo k3s kubectl logs -n <namespace> <pod>`.
+- Rollout fails with a `Pending` pod: inspect `sudo k3s kubectl get pods -n <namespace> -o wide`, `sudo k3s kubectl get events -n <namespace> --sort-by=.lastTimestamp`, and `sudo k3s kubectl get pvc -n <namespace>`. Follow any `FailedScheduling` event for node capacity, taints, selectors, or quota. A `kuberc` preferences-file warning is separate and does not explain a pod with no assigned node. Set `KUBERC=off` in `/etc/codedeck/worker.env` and restart `codedeck-worker` to suppress it.
 - Ingress unavailable: check Traefik, wildcard DNS, `K3S_INGRESS_DOMAIN`, the HTTP security group rule, and service endpoint readiness.
 - ResourceQuota exceeded: lower replicas or adjust the per-namespace limits after reviewing EC2 capacity.
 

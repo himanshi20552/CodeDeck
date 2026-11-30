@@ -1,6 +1,6 @@
 # CodeDeck — AI & RAG Pipeline
 
-This document details the core artificial intelligence and Retrieval-Augmented Generation (RAG) pipelines powering CodeDeck's intelligent features. The pipeline transforms raw codebase data into actionable insights, automated testing, and deployment guidance.
+This document details the core artificial intelligence and Retrieval-Augmented Generation (RAG) pipelines powering CodeDeck's repository intelligence and deployment guidance.
 
 ```text
 ┌───────────────┐     ┌───────────────┐     ┌────────────────┐
@@ -10,8 +10,8 @@ This document details the core artificial intelligence and Retrieval-Augmented G
                                                     │
                                                     ▼
 ┌───────────────┐     ┌───────────────┐     ┌────────────────┐
-│ AI Test       │◀────│ Deployment    │◀────│ Semantic       │
-│ Generation    │     │ Generation    │     │ Retrieval      │
+│ AI Q&A        │◀────│ Deployment    │◀────│ Semantic       │
+│               │     │ Generation    │     │ Retrieval      │
 └───────────────┘     └───────────────┘     └────────────────┘
         │
         ▼
@@ -66,17 +66,7 @@ CodeDeck leverages AI to determine the optimal deployment strategy.
 *   The deterministic signals (language, framework, ports) and relevant file chunks (like `Dockerfile` if it exists, or `requirements.txt`) are passed to the LLM.
 *   The LLM is prompted to output deployment guidance, specifically identifying missing infrastructure components (like generating a missing Dockerfile or standard Kubernetes manifests).
 
-## 6. AI Test Generation
-
-CodeDeck automates testing to validate deployment stability.
-
-1.  **Route Detection:** Heuristics or AI identify API routes in the codebase.
-2.  **Generation Prompt:** The LLM receives the route definitions and is instructed to generate testing code (specifically utilizing the `pytest` framework for Python projects).
-3.  **Execution Environment:** The generated tests are saved to disk (e.g., `test_app.py`).
-4.  **Subprocess Execution:** CodeDeck invokes a secure subprocess to run the `pytest` command. *The LLM does not execute the code.*
-5.  **Parsing:** The standard output and standard error from the test runner are captured for analysis.
-
-## 7. Deployment Failure Analysis
+## 6. Deployment Failure Analysis
 
 When an infrastructure task fails, AI accelerates the debugging process.
 
@@ -85,7 +75,7 @@ When an infrastructure task fails, AI accelerates the debugging process.
 *   **Analysis Prompt:** The error trace, along with relevant codebase context (like the entrypoint script or Dockerfile), is sent to the LLM.
 *   **Resolution:** The LLM responds with a root cause analysis and a proposed fix, significantly reducing Mean Time To Resolution (MTTR).
 
-## 8. Evaluation Mechanism
+## 7. Evaluation Mechanism
 
 To ensure the reliability of the RAG pipeline, CodeDeck includes a built-in evaluation protocol.
 

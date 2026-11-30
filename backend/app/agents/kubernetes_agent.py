@@ -38,6 +38,7 @@ def generate_database_manifest(app_name: str, database: str | None) -> str | Non
             - name: POSTGRES_PASSWORD
               value: deploymind"""
         port = 5432
+        probe_command = 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
     elif database == "mysql":
         image = "mysql:8.4"
         env = """            - name: MYSQL_DATABASE
@@ -49,6 +50,7 @@ def generate_database_manifest(app_name: str, database: str | None) -> str | Non
             - name: MYSQL_ROOT_PASSWORD
               value: deploymind-root"""
         port = 3306
+        probe_command = 'mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" --silent'
     elif database == "mongodb":
         # Local staging only: keep MongoDB private to the Kubernetes namespace.
         # The URI injected into the application uses the same app-db Service.
@@ -56,10 +58,42 @@ def generate_database_manifest(app_name: str, database: str | None) -> str | Non
         env = """            - name: MONGO_INITDB_DATABASE
               value: app"""
         port = 27017
+        probe_command = "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
     else:
         return None
 
     name = f"{app_name}-db"
+    probes = f'''          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  {probe_command}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  {probe_command}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  {probe_command}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+'''
     return f"""apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -91,16 +125,7 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
-          readinessProbe:
-            tcpSocket:
-              port: {port}
-            initialDelaySeconds: 10
-            periodSeconds: 5
-          livenessProbe:
-            tcpSocket:
-              port: {port}
-            initialDelaySeconds: 30
-            periodSeconds: 10
+{probes}---
 ---
 apiVersion: v1
 kind: Service

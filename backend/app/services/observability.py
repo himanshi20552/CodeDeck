@@ -77,7 +77,6 @@ _SAFE_OPERATIONS = {
     "repository_index",
     "repository_retrieval",
     "llm_generation",
-    "ai_tests",
     "docker_build",
     "kubernetes_rollout",
     "smoke_test",

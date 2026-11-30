@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 
-from app.api import analysis, approvals, deployments, monitoring, projects, system, worker
+from app.api import analysis, approvals, deployments, monitoring, notifications, projects, system, worker
 from app.core.config import settings
 from app.db.database import init_db
 from app.services.observability import (
@@ -73,6 +73,7 @@ app.include_router(approvals.router)
 app.include_router(system.router)
 app.include_router(worker.router)
 app.include_router(monitoring.router)
+app.include_router(notifications.router)
 
 
 @app.exception_handler(RequestValidationError)

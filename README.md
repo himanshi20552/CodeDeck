@@ -5,7 +5,7 @@ CodeDeck is an integrated platform that accelerates software development by comb
 ## Core Workflow
 
 ```text
-GitHub Repo -> Analysis -> RAG Q&A -> AI Testing -> Docker Build -> Kubernetes Deploy -> Smoke Test -> Results
+GitHub Repo -> Analysis -> RAG Q&A -> Docker Build -> Kubernetes Deploy -> Smoke Test -> Results
 ```
 
 ## Technology Stack
@@ -47,7 +47,7 @@ GitHub Repo -> Analysis -> RAG Q&A -> AI Testing -> Docker Build -> Kubernetes D
 
 | Framework / Environment | Support Level | Features |
 |-------------------------|---------------|----------|
-| Python (FastAPI/Flask/Django) | Excellent | Analysis, RAG, AI Tests, Auto-Deploy |
+| Python (FastAPI/Flask/Django) | Excellent | Analysis, RAG, Auto-Deploy |
 | Node.js (Express) | Good | Analysis, RAG, Auto-Deploy |
 | Java (Spring Boot) | Good | Analysis, RAG, Auto-Deploy |
 | React / static frontend | Good | Analysis, RAG, containerized static deployment |

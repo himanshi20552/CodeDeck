@@ -22,7 +22,7 @@ sudo docker info
 
 Install Python 3.11+, Git, and the CodeDeck backend package on the instance. The worker uses the CodeDeck staging deployment implementation, Docker for builds, and `k3s ctr images import` to copy the image into K3s containerd. Docker and containerd image stores are separate.
 
-Create a dedicated worker env file at `/etc/codedeck/worker.env`, mode `0600`, with the same `REMOTE_WORKER_TOKEN` and `WORKER_ID` as the control plane, a reachable `REMOTE_WORKER_URL`, `DEPLOYMENT_TARGET=remote`, `KUBECONFIG=/etc/codedeck/kube/config`, and an isolated `WORKSPACE_DIR`. Never put these values in frontend configuration. If the worker runs as an unprivileged service account, give it read-only access to this kubeconfig and a restricted sudo rule for `k3s ctr images import` (`K3S_CTR_USE_SUDO=true`); do not make the K3s API reachable from the internet.
+Create a dedicated worker env file at `/etc/codedeck/worker.env`, mode `0600`, with the same `REMOTE_WORKER_TOKEN` and `WORKER_ID` as the control plane, a reachable `REMOTE_WORKER_URL`, `DEPLOYMENT_TARGET=remote`, `KUBECONFIG=/etc/codedeck/kube/config`, `KUBERC=off`, and an isolated `WORKSPACE_DIR`. `KUBERC=off` disables optional kubectl preferences; it does not fix a pod that the scheduler cannot place. Never put these values in frontend configuration. If the worker runs as an unprivileged service account, give it read-only access to this kubeconfig and a restricted sudo rule for `k3s ctr images import` (`K3S_CTR_USE_SUDO=true`); do not make the K3s API reachable from the internet.
 
 For a root-owned kubeconfig readable only by the worker group:
 
@@ -49,6 +49,7 @@ WorkingDirectory=/opt/codedeck/backend/backend
 EnvironmentFile=/etc/codedeck/worker.env
 Environment=HOME=/var/lib/codedeck
 Environment=DOCKER_CONFIG=/var/lib/codedeck/docker-config
+Environment=KUBERC=off
 ExecStart=/opt/codedeck/backend/venv/bin/python -m app.worker.runner
 Restart=on-failure
 RestartSec=5
@@ -69,6 +70,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now codedeck-worker
 sudo systemctl status codedeck-worker
 ```
+
+For an existing worker service that prints a `~/.kube/kuberc: permission denied` warning, add `KUBERC=off` to its worker environment or systemd unit, reload systemd, and restart the worker. Confirm the restart completed before submitting another deployment. If the pod remains `Pending`, use the rollout output's pod scheduling details and `FailedScheduling`/volume events; the kuberc warning itself is not the scheduling cause.
 
 The isolated `HOME` and `DOCKER_CONFIG` keep Docker CLI configuration lookup out of `/home` while `ProtectHome=true` is active. This avoids an interactive user's Docker configuration and credentials; no Docker `config.json` is created by this unit. When `DOCKER_CONFIG` is unset, remote Docker subprocesses use a private `docker-config` directory beside the configured workspace. If the worker needs registry authentication, provision a service-owned Docker config explicitly with restrictive permissions. Do not disable `ProtectHome` or loosen home-directory permissions to suppress a CLI warning.
 

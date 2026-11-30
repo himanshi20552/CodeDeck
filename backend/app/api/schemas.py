@@ -69,8 +69,14 @@ class ErrorResponse(BaseModel):
     details: str | None = None
 
 
+class QuestionContextTurn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(min_length=1, max_length=2000)
+
+
 class QuestionRequest(BaseModel):
     question: str = Field(min_length=3, max_length=2000)
+    conversation: list[QuestionContextTurn] = Field(default_factory=list, max_length=8)
 
     @field_validator("question")
     @classmethod
@@ -112,30 +118,6 @@ class EvaluationOut(BaseModel):
     correct: int
     retrieval_accuracy: float
     results: list[EvaluationItemOut]
-
-
-class GeneratedTestCaseOut(BaseModel):
-    name: str
-    rationale: str
-    path: str
-    code: str
-
-
-class TestInferenceOut(BaseModel):
-    name: str
-    target: str
-    inference: str
-
-
-class GeneratedTestRunOut(BaseModel):
-    status: str
-    message: str
-    command: str | None = None
-    generated_tests: list[GeneratedTestCaseOut]
-    stdout: str = ""
-    stderr: str = ""
-    failure_analysis: dict | None = None
-    test_inferences: list[TestInferenceOut] = []
 
 
 class DeploymentContractCheckOut(BaseModel):

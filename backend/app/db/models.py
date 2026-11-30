@@ -192,3 +192,21 @@ class ReleaseApprovalEvent(Base):
     comments: Mapped[str | None] = mapped_column(Text)
     details: Mapped[dict | None] = mapped_column(JSONType)
 
+
+class Notification(Base):
+    """Persisted, deduplicated system activity shared by CodeDeck clients."""
+    __tablename__ = "notifications"
+    __table_args__ = (UniqueConstraint("event_key", name="uq_notifications_event_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    notification_type: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, default="info")
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    message: Mapped[str] = mapped_column(String(2000), nullable=False)
+    project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
+    deployment_id: Mapped[int | None] = mapped_column(ForeignKey("deployments.id", ondelete="SET NULL"), nullable=True, index=True)
+    approval_id: Mapped[int | None] = mapped_column(ForeignKey("release_approvals.id", ondelete="SET NULL"), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+

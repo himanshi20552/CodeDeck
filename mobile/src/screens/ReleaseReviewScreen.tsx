@@ -18,7 +18,7 @@ export default function ReleaseReviewScreen({ approvalId }: { approvalId: number
     }
     const demo = data?.demo_mode === true;
     Alert.alert(decision === "approve" ? "Approve this release?" : "Reject this release?",
-      demo ? (decision === "approve" ? "This local demo records an unverified approval. It does not deploy to production." : "This local demo records an unverified rejection. It does not affect production.") : (decision === "approve" ? "CodeDeck will queue the production rollout after your decision is recorded." : "This release will be marked rejected and will not be queued for production."),
+      demo ? (decision === "approve" ? "This local demo records an unverified approval. It does not deploy to production." : "This local demo records an unverified rejection. It does not affect production.") : (decision === "approve" ? "This records the release approval. A developer must explicitly initiate production promotion in CodeDeck afterward." : "This release will be marked rejected and cannot be promoted to production."),
       [{ text: "Cancel", style: "cancel" }, { text: decision === "approve" ? "Approve release" : "Reject release", style: decision === "reject" ? "destructive" : "default", onPress: async () => {
         setBusy(true); setDecisionError(null);
         try {

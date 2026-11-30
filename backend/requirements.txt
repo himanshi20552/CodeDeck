@@ -1,4 +1,8 @@
 fastapi==0.141.1
+# FastAPI permits Starlette 1.x, but its new optional httpx2 TestClient is not
+# compatible with this suite's standard httpx test client. Keep the supported
+# pre-1.0 line until the tests are migrated deliberately.
+starlette<1.0.0
 uvicorn[standard]==0.52.1
 sqlalchemy==2.0.51
 psycopg[binary]==3.3.4

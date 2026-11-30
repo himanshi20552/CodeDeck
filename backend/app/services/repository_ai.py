@@ -32,6 +32,16 @@ from app.services.observability import (
 
 logger = logging.getLogger("deploymind")
 
+
+def _child_env() -> dict[str, str]:
+    """Return a credential-free environment for repository-supplied commands.
+
+    Repository intelligence must never pass CodeDeck credentials to a checked-out
+    project if it needs to execute one of that project's tools.
+    """
+    return repository_child_environment()
+
+
 _openai_class = None
 _openai_import_checked = False
 _openai_import_lock = threading.Lock()

@@ -4,7 +4,9 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import queue
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -12,12 +14,153 @@ import time
 from threading import Lock
 
 import httpx
+try:
+    from watchdog.events import FileSystemEventHandler
+except ImportError:
+    class FileSystemEventHandler:  # type: ignore[no-redef]
+        pass
 
 from app.core.config import settings
 from app.core.deployment_context import use_deployment_target
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [worker] %(message)s")
 logger = logging.getLogger("codedeck.worker")
+
+
+_WORKSPACE_EXCLUDED = {".git", "node_modules", "venv", ".venv", "env", "__pycache__", "pycache", "build", "dist", ".docker", ".cache", "target", "vendor"}
+_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".crt"}
+
+
+class WorkspaceWatchdog:
+    """Forward safe filesystem metadata from EC2 repository workspaces.
+
+    This uses explicit non-recursive watches per permitted directory so the
+    observer never recurses through `.git`, dependencies or virtualenvs.
+    """
+    def __init__(self, client: "WorkerClient") -> None:
+        self.client = client
+        self.root = Path(settings.workspace_dir).resolve()
+        self._observer = None
+        self._watches: set[str] = set()
+        self._queue: queue.Queue[dict] = queue.Queue(maxsize=10000)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_error: str | None = None
+        self.last_event_at: str | None = None
+
+    @staticmethod
+    def _excluded(relative: Path) -> bool:
+        parts = [part.lower() for part in relative.parts]
+        return (any(part in _WORKSPACE_EXCLUDED or part in {".aws", ".ssh", ".kube"} for part in parts)
+                or any(part == ".env" or part.startswith(".env.") or "secret" in part or "credential" in part for part in parts)
+                or relative.suffix.lower() in _SENSITIVE_SUFFIXES)
+
+    def _identify(self, raw_path: str) -> tuple[int, str] | None:
+        try:
+            candidate = Path(raw_path).resolve(strict=False)
+            relative = candidate.relative_to(self.root)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not relative.parts or not re.fullmatch(r"project_(\d+)", relative.parts[0]):
+            return None
+        if self._excluded(relative):
+            return None
+        return int(relative.parts[0].split("_", 1)[1]), Path(*relative.parts[1:]).as_posix()
+
+    def _schedule_tree(self, base: Path) -> None:
+        if not self._observer:
+            return
+        try:
+            base = base.resolve(strict=False)
+            project = self._identify(str(base))
+            if not project or not base.is_dir():
+                return
+        except OSError:
+            return
+        for current, directories, _ in os.walk(base, followlinks=False):
+            current_path = Path(current)
+            try:
+                directories[:] = [name for name in directories if not (current_path / name).is_symlink() and not self._excluded((current_path / name).relative_to(self.root))]
+            except ValueError:
+                return
+            key = str(current_path)
+            if key not in self._watches:
+                self._observer.schedule(_WorkspaceHandler(self), key, recursive=False)
+                self._watches.add(key)
+
+    def start(self) -> None:
+        try:
+            from watchdog.observers import Observer
+        except ImportError:
+            self.last_error = "Python Watchdog is not installed on the EC2 worker"
+            return
+        if not self.root.is_dir():
+            self.last_error = "EC2 repository workspace root is unavailable"
+            return
+        try:
+            self._observer = Observer()
+            self._observer.schedule(_WorkspaceHandler(self), str(self.root), recursive=False)
+            self._watches.add(str(self.root))
+            for path in self.root.iterdir():
+                if path.is_dir() and re.fullmatch(r"project_\d+", path.name):
+                    self._schedule_tree(path)
+            self._observer.start()
+            self._thread = threading.Thread(target=self._drain, name="codedeck-worker-watchdog", daemon=True)
+            self._thread.start()
+        except Exception as exc:
+            self.last_error = f"EC2 Watchdog could not start ({type(exc).__name__})"
+
+    def status(self) -> dict:
+        return {"status": "available" if self._observer and self._observer.is_alive() else "unavailable",
+                "observer_running": bool(self._observer and self._observer.is_alive()),
+                "workspace_root": str(self.root), "last_event_at": self.last_event_at, "last_error": self.last_error}
+
+    def handle(self, event_type: str, source: str, destination: str | None = None, is_directory: bool = False) -> None:
+        if is_directory:
+            if event_type in {"created", "moved"}:
+                self._schedule_tree(Path(destination or source))
+            return
+        identified = self._identify(destination if event_type == "moved" and destination else source)
+        if not identified or not identified[1]:
+            return
+        project_id, relative = identified
+        normalized = "moved" if event_type == "moved" else event_type
+        try:
+            self._queue.put_nowait({"project_id": project_id, "relative_path": relative, "event_type": normalized,
+                                    "occurred_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        except queue.Full:
+            self.last_error = "EC2 Watchdog event queue is full"
+
+    def _drain(self) -> None:
+        pending: dict[tuple[int, str, str], dict] = {}
+        while not self._stop.is_set():
+            try:
+                item = self._queue.get(timeout=0.25)
+                key = (item["project_id"], item["relative_path"], item["event_type"])
+                item["received_at"] = time.monotonic()
+                pending[key] = item
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            for key, item in list(pending.items()):
+                if item["event_type"] != "modified" or now - item["received_at"] >= 0.75:
+                    pending.pop(key, None)
+                    try:
+                        self.client.post("/api/worker/monitoring/events", item)
+                        self.last_event_at = item["occurred_at"]
+                    except Exception as exc:
+                        self.last_error = f"Could not forward workspace activity ({type(exc).__name__})"
+
+
+class _WorkspaceHandler(FileSystemEventHandler):
+    def __init__(self, watcher: WorkspaceWatchdog) -> None:
+        self.watcher = watcher
+
+    def on_created(self, event): self.watcher.handle("created", event.src_path, is_directory=event.is_directory)
+    def on_modified(self, event):
+        if not event.is_directory: self.watcher.handle("modified", event.src_path)
+    def on_deleted(self, event): self.watcher.handle("deleted", event.src_path, is_directory=event.is_directory)
+    def on_moved(self, event): self.watcher.handle("moved", event.src_path, event.dest_path, event.is_directory)
 
 
 class WorkerClient:
@@ -30,6 +173,7 @@ class WorkerClient:
         )
         self._state_lock = Lock()
         self.active_job_id: int | None = None
+        self.workspace_watchdog: WorkspaceWatchdog | None = None
         from app.services.kubernetes_monitor import CachedClusterSampler
         self.kubernetes_sampler = CachedClusterSampler()
 
@@ -62,6 +206,8 @@ class WorkerClient:
     def health_details(self) -> dict:
         disk = shutil.disk_usage(settings.workspace_dir)
         details = {"docker": False, "docker_buildx": False, "k3s": False, "disk_free_bytes": disk.free}
+        if self.workspace_watchdog:
+            details["workspace_monitoring"] = self.workspace_watchdog.status()
         try:
             details["memory_available_bytes"] = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         except (AttributeError, OSError, ValueError):
@@ -123,6 +269,24 @@ def _phase(message: str) -> str:
     if "appl" in text or "service" in text or "namespace" in text:
         return "DEPLOYING"
     return "RUNNING"
+
+
+def _answer_repository_question_compat(project_id: int, question: str, context: dict, conversation: list[dict]) -> object:
+    """Call repository Q&A across staged worker/application versions.
+
+    The control plane can send conversational context as soon as it is
+    deployed, while an EC2 worker may still have the earlier three-argument
+    answer function.  A follow-up question must still receive a grounded
+    answer during that rolling-update window rather than failing the job.
+    """
+    from app.services.repository_ai import answer_repository_question
+    try:
+        return answer_repository_question(project_id, question, context, conversation=conversation)
+    except TypeError as exc:
+        if "unexpected keyword argument 'conversation'" not in str(exc):
+            raise
+        logger.info("worker repository AI does not yet support conversation context; retrying without it")
+        return answer_repository_question(project_id, question, context)
 
 
 def _execute(client: WorkerClient, job: dict) -> None:
@@ -230,12 +394,12 @@ def _execute(client: WorkerClient, job: dict) -> None:
             return
 
         if payload.get("operation") == "repository_question":
-            from app.services.repository_ai import answer_repository_question
             report("Indexing repository and preparing a grounded answer on the EC2 worker")
             context = dict(payload.get("analysis") or {})
             context["repository_url"] = payload["repository_url"]
-            result = answer_repository_question(int(payload["project_id"]), payload["question"], context,
-                                                conversation=payload.get("conversation") or [])
+            result = _answer_repository_question_compat(
+                int(payload["project_id"]), payload["question"], context, payload.get("conversation") or []
+            )
             execution_succeeded = True
             client.post(f"/api/worker/jobs/{job_id}/complete", {
                 "status": "SUCCEEDED", "result": result.model_dump(mode="json"),
@@ -298,6 +462,8 @@ def main() -> None:
         raise SystemExit("REMOTE_WORKER_URL and REMOTE_WORKER_TOKEN must be configured for the worker")
     client = WorkerClient()
     Path(settings.workspace_dir).mkdir(parents=True, exist_ok=True)
+    client.workspace_watchdog = WorkspaceWatchdog(client)
+    client.workspace_watchdog.start()
     stop = threading.Event()
     # Establish the heartbeat row before claiming work. The claim endpoint uses
     # it to associate an in-flight deployment with this worker for recovery.

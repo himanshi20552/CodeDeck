@@ -30,17 +30,6 @@ services:
       # not the host-mapped localhost:5433 value in .env
       DATABASE_URL: postgresql+psycopg://deploymind:deploymind@db:5432/deploymind
       CORS_ORIGINS: "http://localhost:3000,http://localhost:5173,http://localhost"
-      KIND_CLUSTER_NAME: deploymind
-      K8S_NAMESPACE: deploymind
-    volumes:
-      - ./backend/app:/app/app
-      - workspace:/tmp/deploymind
-      - /var/run/docker.sock:/var/run/docker.sock
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
     depends_on:
       db:
         condition: service_healthy
@@ -76,30 +65,6 @@ services:
       timeout: 3s
       retries: 10
 
-  grafana:
-    image: grafana/grafana:13.2.1
-    profiles: [observability]
-    ports:
-      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
-    environment:
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-for-local-use}
-      GF_USERS_ALLOW_SIGN_UP: "false"
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
-    depends_on:
-      prometheus:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health >/dev/null"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
-
 volumes:
   pgdata:
-  workspace:
   prometheus-data:
-  grafana-data:

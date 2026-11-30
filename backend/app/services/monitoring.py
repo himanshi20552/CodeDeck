@@ -1,7 +1,7 @@
 """Watchdog repository events, persisted alerts, and monitoring lifecycle."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 import os
 from pathlib import Path
@@ -139,6 +139,7 @@ class MonitoringService:
         self._kubernetes_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._last_error: str | None = None
+        self._workspace_notice: str | None = None
         self._last_event_at: str | None = None
         self._latest_snapshot: dict | None = None
         self._watchdog_failure_recorded = False
@@ -163,7 +164,14 @@ class MonitoringService:
         if not WATCHDOG_AVAILABLE:
             self._last_error = "Python Watchdog is not installed"
         elif not self.root.is_dir():
-            self._last_error = "Configured workspace root is unavailable"
+            # Render's filesystem is intentionally separate from the EC2
+            # worker workspaces. This makes repository filesystem monitoring
+            # unavailable there, but it must not mark platform/Kubernetes
+            # monitoring as failed or create a misleading critical alert.
+            if settings.deployment_target == "remote":
+                self._workspace_notice = "Repository workspace monitoring is not attached to this hosted control plane"
+            else:
+                self._last_error = "Configured workspace root is unavailable"
         else:
             try:
                 observer = Observer()
@@ -418,6 +426,50 @@ class MonitoringService:
         finally:
             db.close()
 
+    def ingest_remote_file_event(self, db: Session, *, project_id: int, relative_path: str,
+                                 event_type: str, occurred_at: datetime | str | None = None) -> bool:
+        """Persist a filtered Watchdog event forwarded by the EC2 worker.
+
+        The control plane deliberately receives paths and event metadata only;
+        it never receives file content or an arbitrary host path.
+        """
+        path = relative_path.replace("\\", "/").strip("/")
+        if (not path or path.startswith("/") or ".." in Path(path).parts
+                or event_type not in {"created", "modified", "deleted", "moved"}
+                or _excluded(path, self._extra_patterns)):
+            return False
+        project = db.get(Project, project_id)
+        if not project:
+            return False
+        observed = _utc(occurred_at)
+        # A network retry must not manufacture duplicate activity rows.
+        duplicate = db.query(MonitoringEvent.id).filter(
+            MonitoringEvent.project_id == project_id,
+            MonitoringEvent.relative_path == path,
+            MonitoringEvent.event_type == event_type,
+            MonitoringEvent.occurred_at >= observed - timedelta(seconds=2),
+            MonitoringEvent.occurred_at <= observed + timedelta(seconds=2),
+        ).first()
+        if duplicate:
+            return False
+        context, deployment_id, analysis_id = self._context(db, project)
+        summary = {
+            "created": "Repository file created",
+            "modified": "Repository file modified",
+            "deleted": "Repository file deleted",
+            "moved": "Repository file moved",
+        }[event_type]
+        db.add(MonitoringEvent(project_id=project.id, deployment_id=deployment_id, analysis_id=analysis_id,
+                               relative_path=path, event_type=event_type, occurred_at=observed,
+                               workflow_context=context, processing_status="recorded", summary=summary))
+        if event_type == "deleted" and context == "idle":
+            upsert_alert(db, fingerprint=f"repository-delete:{project.id}:{path}", source="repository",
+                         alert_type="repository_file_deleted", severity="warning", title="Repository file deleted",
+                         message=f"{project.repository_name}: {path} was deleted outside an active CodeDeck operation.",
+                         project_id=project.id, observed_at=observed)
+        self._last_event_at = observed.isoformat()
+        return True
+
     def process_deployment_outcome(self, db: Session, deployment: Deployment) -> None:
         if (deployment.status or "").lower() not in {"failed", "error"}:
             return
@@ -527,7 +579,9 @@ class MonitoringService:
                 "observer_running": observer_running, "event_processor_running": bool(self._processor and self._processor.is_alive()),
                 "monitored_project_count": len(self._registered), "last_event_at": self._last_event_at,
                 "last_error": self._last_error, "kubernetes_mode": "local-poller" if settings.deployment_target == "local" else "remote-worker-heartbeat",
-                "kubernetes_snapshot_at": self._latest_snapshot.get("sampled_at") if self._latest_snapshot else None}
+                "kubernetes_snapshot_at": self._latest_snapshot.get("sampled_at") if self._latest_snapshot else None,
+                "workspace_monitoring": "available" if observer_running else "hosted-unavailable" if self._workspace_notice else "unavailable",
+                "workspace_message": self._workspace_notice}
 
     def latest_snapshot(self) -> dict | None:
         return self._latest_snapshot

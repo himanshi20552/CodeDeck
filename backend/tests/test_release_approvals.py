@@ -62,6 +62,21 @@ def test_approval_decisions_are_single_and_audited_unverified():
     db.close()
 
 
+def test_developer_release_status_exposes_gate_without_manager_details():
+    db = Session(); project, staging = release_fixture(db)
+    approval, _ = request_release_approval(db, project, staging, "release requester")
+    decide_release(db, approval.id, decision="approved", approver_identity="manager@example.test", comments="Approved for production")
+    db.commit()
+
+    payload = approvals.project_release_status(project.id, db=db)
+
+    assert payload["items"][0]["status"] == "Approved"
+    assert payload["items"][0]["staging_deployment"]["id"] == staging.id
+    assert "comments" not in payload["items"][0]
+    assert "approver_identity" not in payload["items"][0]
+    db.close()
+
+
 def test_expired_pending_approval_cannot_be_decided_or_queued():
     from datetime import timedelta
     from app.services.release_approvals import now_utc

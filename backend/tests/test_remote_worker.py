@@ -60,6 +60,18 @@ def test_worker_phase_uses_reported_stage_not_percentage():
     assert _phase("Preparing repository source") == "RUNNING"
 
 
+def test_repository_question_retries_on_an_older_worker_ai_signature(monkeypatch):
+    calls = []
+
+    def older_answer(project_id, question, context):
+        calls.append((project_id, question, context))
+        return "grounded answer"
+
+    monkeypatch.setattr("app.services.repository_ai.answer_repository_question", older_answer)
+    assert runner._answer_repository_question_compat(4, "What does this do?", {"repository_url": "https://example.test/repo"}, [{"question": "Earlier", "answer": "Context"}]) == "grounded answer"
+    assert calls == [(4, "What does this do?", {"repository_url": "https://example.test/repo"})]
+
+
 def test_worker_authentication_requires_the_shared_bearer_secret(monkeypatch):
     monkeypatch.setattr(settings, "remote_worker_token", "test-worker-secret")
     _authenticate("Bearer test-worker-secret")

@@ -13,7 +13,8 @@ def test_deployment_contract_is_ready_for_valid_fastapi_artifacts():
     )
 
     assert result.status == "ready"
-    assert result.preview_path == "/api/projects/7/preview/"
+    assert result.target == "aws-ec2-k3s"
+    assert result.preview_path is None
     assert any(check.name == "Entrypoint" and check.status == "passed" for check in result.checks)
 
 

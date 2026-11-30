@@ -18,8 +18,6 @@ class Settings(BaseSettings):
     groq_model: str = "qwen/qwen3.8-27b"
     database_url: str = "postgresql+psycopg://deploymind:deploymind@localhost:5432/deploymind"
     github_token: str = ""
-    ghcr_username: str = ""
-    ghcr_token: str = ""
     workspace_dir: str = "/tmp/deploymind"
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     kind_cluster_name: str = "deploymind"

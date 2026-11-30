@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
-import resource
 import time
+
+try:  # unavailable on Windows development hosts
+    import resource
+except ImportError:  # pragma: no cover - exercised on Windows only
+    resource = None
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
@@ -25,14 +29,17 @@ def _time(value):
 
 def _codedeck_runtime_health() -> dict:
     """Small, dependency-free health sample for the CodeDeck API process."""
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    # Linux reports ru_maxrss in KiB; CodeDeck runs in a Linux container.
-    rss_bytes = int(usage.ru_maxrss) * 1024
+    usage = resource.getrusage(resource.RUSAGE_SELF) if resource else None
+    # Linux reports ru_maxrss in KiB; Render runs the API in Linux. Local
+    # Windows development keeps the runtime card useful without pretending a
+    # memory measurement is available.
+    rss_text = f"memory peak {int(usage.ru_maxrss) // 1024} MiB" if usage else "memory peak unavailable"
+    cpu_seconds = usage.ru_utime + usage.ru_stime if usage else time.process_time()
     return {
         "status": "available",
         "message": (
             f"API process up for {int(time.time() - _PROCESS_STARTED_AT)}s · "
-            f"CPU {usage.ru_utime + usage.ru_stime:.2f}s · memory peak {rss_bytes // (1024 * 1024)} MiB"
+            f"CPU {cpu_seconds:.2f}s · {rss_text}"
         ),
         "sampled_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -143,6 +150,8 @@ def monitoring_dashboard(
     namespace_rows = db.query(Deployment.details).filter(Deployment.project_id == effective_project_id).all() if effective_project_id is not None else []
     namespaces = {item[0].get("namespace") for item in namespace_rows if isinstance(item[0], dict) and item[0].get("namespace")}
     snapshot, worker_online, worker_last_seen = _snapshot()
+    worker_row = db.get(WorkerHeartbeat, settings.worker_id) if settings.deployment_target == "remote" else None
+    worker_workspace_monitoring = ((worker_row.details or {}).get("workspace_monitoring") if worker_row else None)
     snapshot = _filter_snapshot(snapshot, effective_project_id, deployment, namespaces)
 
     try:
@@ -153,7 +162,7 @@ def monitoring_dashboard(
     monitor_status = monitoring_service.service_status()
     if not monitor_status["enabled"]:
         monitor_state = "disabled"
-    elif monitor_status["observer_running"] and monitor_status["event_processor_running"]:
+    elif monitor_status["event_processor_running"] and (monitor_status["observer_running"] or monitor_status.get("workspace_monitoring") == "hosted-unavailable"):
         monitor_state = "available"
     elif monitor_status["last_error"]:
         monitor_state = "degraded"
@@ -170,7 +179,8 @@ def monitoring_dashboard(
                               "message": "Worker heartbeat current" if worker_online else "Remote worker is offline"} if settings.deployment_target == "remote" else {"status": "not_required", "message": "Local Kubernetes target"},
             "kubernetes": {"status": snapshot.get("status", "unavailable"), "message": snapshot.get("message") or "Kubernetes API sample received", "sampled_at": snapshot.get("sampled_at")},
         },
-        "monitoring_service": {**monitor_status, "status": monitor_state},
+        "monitoring_service": {**monitor_status, "status": monitor_state,
+                               "worker_workspace_monitoring": worker_workspace_monitoring},
         "kubernetes": snapshot,
         "file_activity": [{"id": event.id, "project_id": event.project_id, "deployment_id": event.deployment_id,
                            "analysis_id": event.analysis_id, "path": event.relative_path, "event_type": event.event_type,

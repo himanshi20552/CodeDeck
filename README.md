@@ -73,16 +73,15 @@ GitHub Repo -> Analysis -> RAG Q&A -> Docker Build -> Kubernetes Deploy -> Smoke
 - `/health/live` checks process liveness; `/health/ready` checks database readiness.
 - `/api/system/status`, `/api/system/worker`, and `/api/system/integrations` report backend and optional integration status.
 - `/metrics` exposes Prometheus metrics when the dependency is installed.
-- Grafana: `http://localhost:3001`; Prometheus: `http://localhost:9090`. Configure credentials in `.env`.
-- Backend tests: `cd backend; ..\\.venv\\Scripts\\python.exe -m pytest -q` (or `pytest -q` in an activated environment).
+- Prometheus: `http://localhost:9090` when the optional observability profile is running.
+- Backend tests: install `backend/requirements-dev.txt`, then run `cd backend; ..\\.venv\\Scripts\\python.exe -m pytest -q`.
 - Frontend production build: `cd frontend; npm ci; npm run build`.
-- Retrieval evaluation: `cd backend; ..\\.venv\\Scripts\\python.exe scripts/evaluate_retrieval.py`.
 
 Copy `.env.example` to `.env`. The first semantic index may download FastEmbed's BGE-small model; no hosted embeddings API is used. Set `SEMANTIC_EMBEDDINGS_ENABLED=false` for lexical-only operation or deterministic tests.
 
 ## Deployment notes
 
-Remote staging is the default target. FastAPI stores a queued deployment in PostgreSQL; the EC2 worker polls, builds, imports the image into K3s containerd, applies manifests, waits for rollout, and persists status and logs. See [Remote Deployment Architecture](docs/REMOTE_DEPLOYMENT_ARCHITECTURE.md), [K3s Deployment](docs/K3S_DEPLOYMENT.md), and [Deployment Security](docs/DEPLOYMENT_SECURITY.md). To expose the optional Local kind choice in the dashboard, set `LOCAL_KIND_ENABLED=true` on the backend and provide local Docker/kind/kubectl access. GitHub Actions do not deploy to EC2.
+Remote EC2/K3s staging is the delivery target. FastAPI stores a queued deployment in PostgreSQL; the EC2 worker polls, builds, imports the image into K3s containerd, applies manifests, waits for rollout, and persists status and logs. See [Remote Deployment Architecture](docs/REMOTE_DEPLOYMENT_ARCHITECTURE.md), [K3s Deployment](docs/K3S_DEPLOYMENT.md), and [Deployment Security](docs/DEPLOYMENT_SECURITY.md). GitHub Actions do not deploy to EC2.
 
 When a K3s ingress domain is configured, the worker reports an HTTP hostname after smoke testing. Without a domain, the worker verifies through a worker-local port-forward and reports no public URL. HTTPS and automated namespace cleanup are not implemented.
 

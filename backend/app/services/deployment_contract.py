@@ -1,4 +1,4 @@
-"""Vercel-style deployment readiness metadata for DeployMind's local target."""
+"""Deployment readiness metadata for CodeDeck's EC2/K3s target."""
 
 from pydantic import BaseModel, Field
 
@@ -13,8 +13,8 @@ class DeploymentContractCheck(BaseModel):
 
 class DeploymentContract(BaseModel):
     status: str
-    target: str = "local-kind"
-    preview_path: str
+    target: str = "aws-ec2-k3s"
+    preview_path: str | None = None
     entrypoint: str | None = None
     checks: list[DeploymentContractCheck] = Field(default_factory=list)
     summary: str
@@ -25,7 +25,7 @@ def build_deployment_contract(
     analysis: dict,
     files: dict[str, str],
 ) -> DeploymentContract:
-    """Describe whether generated artifacts form a deployable local preview.
+    """Describe whether generated artifacts form a deployable EC2/K3s release.
 
     Warnings are intentionally non-blocking: staging remains the final runtime
     verification, while invalid generated configuration is blocked early.
@@ -82,7 +82,7 @@ def build_deployment_contract(
                 name="Required services",
                 status="passed",
                 message=(
-                    "Local staging will create: "
+                    "Staging will create: "
                     + ", ".join(str(item) for item in dependencies)
                 ),
             )
@@ -140,7 +140,7 @@ def build_deployment_contract(
             DeploymentContractCheck(
                 name="Service scope",
                 status="warning",
-                message=f"Local preview deploys the primary backend only ({services or 'multi-service repository'})",
+                message=f"Staging deploys the primary backend only ({services or 'multi-service repository'})",
             )
         )
 
@@ -148,7 +148,7 @@ def build_deployment_contract(
     warnings = [check for check in checks if check.status == "warning"]
     status = "blocked" if blocked else "attention" if warnings else "ready"
     summary = (
-        "Deployment artifacts are ready for a local staging preview."
+        "Deployment artifacts are ready for EC2/K3s staging."
         if status == "ready"
         else "Deployment can proceed with operational warnings."
         if status == "attention"
@@ -156,7 +156,7 @@ def build_deployment_contract(
     )
     return DeploymentContract(
         status=status,
-        preview_path=f"/api/projects/{project_id}/preview/",
+        preview_path=None,
         entrypoint=entrypoint if isinstance(entrypoint, str) else None,
         checks=checks,
         summary=summary,

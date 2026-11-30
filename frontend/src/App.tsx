@@ -258,7 +258,7 @@ export default function App() {
   const [qaConversation, setQaConversation] = useState<{ question: string; answer: string; sources: RepositoryAnswer['sources'] }[]>([])
   const [question, setQuestion] = useState('What framework does this project use?')
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null)
-  const [deploymentTarget, setDeploymentTarget] = useState('remote')
+  const deploymentTarget = 'remote'
   const [apiOk, setApiOk] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [deploying, setDeploying] = useState(false)
@@ -349,7 +349,6 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (systemStatus) setDeploymentTarget(systemStatus.deployment_target)
   }, [systemStatus?.deployment_target])
 
   useEffect(() => {
@@ -1022,8 +1021,10 @@ export default function App() {
                     ))}
                     <div className="rounded border border-zinc-800 bg-zinc-900/60 p-3">
                       <div className="flex items-center justify-between gap-2"><span className="text-[10px] uppercase tracking-widest text-zinc-500">Monitoring service</span><span className={`rounded border px-1.5 py-0.5 text-[9px] uppercase ${monitoringData.monitoring_service.status === 'available' ? 'border-emerald-800 text-emerald-300' : 'border-amber-800 text-amber-300'}`}>{monitoringData.monitoring_service.status}</span></div>
-                      <div className="mt-2 text-[10px] text-zinc-400">Watchdog {monitoringData.monitoring_service.observer_running ? 'running' : 'stopped'} · {monitoringData.monitoring_service.monitored_project_count} registered project(s)</div>
+                      <div className="mt-2 text-[10px] text-zinc-400">Watchdog {monitoringData.monitoring_service.worker_workspace_monitoring?.observer_running ? 'running on EC2 workspace host' : monitoringData.monitoring_service.observer_running ? 'running' : 'waiting for EC2 workspace host'} · {monitoringData.monitoring_service.monitored_project_count} registered project(s)</div>
                       <div className="mt-1 text-[9px] text-zinc-600">Kubernetes mode: {monitoringData.monitoring_service.kubernetes_mode} · Last file event: {formatWorkflowTime(monitoringData.monitoring_service.last_event_at)}</div>
+                      {monitoringData.monitoring_service.workspace_message && <div className="mt-2 text-[10px] text-zinc-500">{monitoringData.monitoring_service.workspace_message}</div>}
+                      {monitoringData.monitoring_service.worker_workspace_monitoring?.last_error && <div className="mt-2 text-[10px] text-amber-300">EC2 Watchdog: {monitoringData.monitoring_service.worker_workspace_monitoring.last_error}</div>}
                       {monitoringData.monitoring_service.last_error && <div className="mt-2 text-[10px] text-amber-300">{monitoringData.monitoring_service.last_error}</div>}
                     </div>
                   </div>
@@ -1366,26 +1367,14 @@ export default function App() {
                 <>
                   <div className="rounded border border-zinc-800 bg-zinc-900/50 p-4">
                     <div className="mb-3 text-[10px] uppercase tracking-widest text-zinc-500">Infrastructure</div>
-                    <label className="mb-3 flex items-center gap-3 text-xs text-zinc-300">
-                      <span>Deployment target</span>
-                      <select
-                        value={deploymentTarget}
-                        onChange={event => setDeploymentTarget(event.target.value)}
-                        className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs"
-                      >
-                        {(systemStatus?.deployment_targets ?? ['remote']).map(target => (
-                          <option key={target} value={target}>{target === 'remote' ? 'AWS EC2 / K3s (Primary)' : 'Local kind (Development)'}</option>
-                        ))}
-                      </select>
-                    </label>
                     <div className="grid gap-3 sm:grid-cols-3">
-                      <Pill label="Deployment Target" value={deploymentTarget === 'remote' ? 'AWS EC2 / K3s' : 'Local kind'} />
-                      <Pill label={deploymentTarget === 'remote' ? 'EC2 Worker' : 'Local kind'} value={deploymentTarget === 'remote' ? (systemStatus?.worker?.online ? 'Connected' : 'Offline') : (systemStatus?.local_kind?.ok ? 'Ready' : 'Unavailable')} />
-                      <Pill label={deploymentTarget === 'remote' ? 'K3s Node' : 'kind Cluster'} value={deploymentTarget === 'remote' ? (systemStatus?.worker?.details?.node_status ? String(systemStatus.worker.details.node_status) : 'Waiting for worker health') : (systemStatus?.local_kind?.clusters?.join(', ') || 'No kind cluster')} />
+                      <Pill label="Deployment Target" value="AWS EC2 / K3s" />
+                      <Pill label="EC2 Worker" value={systemStatus?.worker?.online ? 'Connected' : 'Offline'} />
+                      <Pill label="K3s Node" value={systemStatus?.worker?.details?.node_status ? String(systemStatus.worker.details.node_status) : 'Waiting for worker health'} />
                     </div>
                     <div className="mt-2 text-[11px] text-zinc-500">
-                      {deploymentTarget === 'remote' ? (systemStatus?.worker?.message ?? 'Worker status unavailable') : (systemStatus?.local_kind?.message ?? 'Local kind status unavailable')}
-                      {deploymentTarget === 'remote' && systemStatus?.worker?.last_seen && ` · Last heartbeat ${new Date(systemStatus.worker.last_seen).toLocaleString()}`}
+                      {systemStatus?.worker?.message ?? 'Worker status unavailable'}
+                      {systemStatus?.worker?.last_seen && ` · Last heartbeat ${new Date(systemStatus.worker.last_seen).toLocaleString()}`}
                     </div>
                   </div>
                   {/* Pipeline steps for K8s */}
@@ -1407,7 +1396,7 @@ export default function App() {
                     )
                   })}
 
-                  {stagingSucceeded && deploymentTarget === systemStatus?.deployment_target && !approvalForCurrentStaging && (
+                  {stagingSucceeded && !approvalForCurrentStaging && (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
                       <div><div className="text-sm font-semibold text-sky-200">Staging is ready for review</div><p className="mt-1 text-xs text-zinc-400">Send this release to the manager approval inbox. Production will remain gated until a manager decides.</p></div>
                       <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Sending request…' : 'Request manager approval'}</button>
@@ -1470,7 +1459,7 @@ export default function App() {
                       <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-zinc-500">
                         <span>Target: {deploymentContract.target}</span>
                         {deploymentContract.entrypoint && <span>Entrypoint: {deploymentContract.entrypoint}</span>}
-                        <span>Preview: {deploymentContract.preview_path}</span>
+                        <span>{deploymentContract.preview_path ? `Preview: ${deploymentContract.preview_path}` : 'Public staging URL is assigned after deployment'}</span>
                       </div>
                     </div>
                   )}
@@ -1492,17 +1481,6 @@ export default function App() {
                       >
                         {cancelingStaging || selected.status === 'staging_cancel_requested' ? 'Canceling Staging…' : 'Cancel Staging'}
                       </button>
-                    )}
-                    {(deploymentTarget === 'local' && ['staging_healthy', 'release_approved'].includes(selected.status)) && (
-                      <a
-                        href={`/api/projects/${selected.id}/preview/docs`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="rounded bg-purple-700 px-4 py-2 text-xs font-medium text-white hover:bg-purple-600 flex items-center gap-1.5 shadow-lg shadow-purple-900/30 transition-colors"
-                      >
-                        <span>Open Live Preview (Swagger Docs)</span>
-                        <span className="text-[10px] opacity-75">↗</span>
-                      </a>
                     )}
                     {deploymentTarget === 'remote' && remoteApplicationUrl && ['staging_healthy', 'release_approved'].includes(selected.status) && (
                       <a href={remoteApplicationUrl} target="_blank" rel="noopener noreferrer" className="rounded bg-purple-700 px-4 py-2 text-xs font-medium text-white hover:bg-purple-600">
@@ -1631,48 +1609,21 @@ export default function App() {
                     </section>
                   )}
 
-                  {/* Smoke test result & Live Endpoints */}
+                  {/* Smoke result. A repository's own routes are unknown, so
+                      only the persisted EC2 ingress URL is shown. */}
                   {smokeResult && (
                     <div className={`rounded border p-4 text-xs ${
                       smokeResult.status === 'passed'
                         ? 'border-emerald-700/30 bg-emerald-950/20'
                         : 'border-red-700/30 bg-red-950/20'
                     }`}>
-                      <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Smoke Test & Live Endpoints</div>
+                      <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Smoke Test</div>
                       <div className={`font-bold flex items-center gap-1.5 ${smokeResult.status === 'passed' ? 'text-emerald-400' : 'text-red-400'}`}>
                         <span>{smokeResult.status === 'passed' ? 'PASSED' : 'FAILED'}</span>
                         <span className="font-normal text-zinc-500">·</span>
                         <span className="font-normal text-zinc-400">{String(smokeResult.message ?? '')}</span>
                       </div>
-                      <div className="mt-3 flex flex-wrap gap-2">
-                        <a
-                          href={`/api/projects/${selected.id}/preview/docs`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded bg-emerald-600/20 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30 font-medium transition-colors"
-                        >
-                          <span>Interactive API Docs</span>
-                          <span className="text-[10px] opacity-70">↗</span>
-                        </a>
-                        <a
-                          href={`/api/projects/${selected.id}/preview/openapi.json`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded bg-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700 border border-zinc-700 transition-colors"
-                        >
-                          <span>OpenAPI Schema</span>
-                          <span className="text-[10px] opacity-70">↗</span>
-                        </a>
-                        <a
-                          href={`/api/projects/${selected.id}/preview/`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded bg-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700 border border-zinc-700 transition-colors"
-                        >
-                          <span>App Root Endpoint</span>
-                          <span className="text-[10px] opacity-70">↗</span>
-                        </a>
-                      </div>
+                      {remoteApplicationUrl && <div className="mt-3"><a href={remoteApplicationUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded bg-emerald-600/20 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30 font-medium transition-colors">Open deployed application <span className="text-[10px] opacity-70">↗</span></a></div>}
                     </div>
                   )}
 

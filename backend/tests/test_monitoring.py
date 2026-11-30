@@ -70,6 +70,26 @@ def test_file_move_records_both_relative_paths_without_file_contents(monkeypatch
     assert event["summary"] == "Moved from old.py to src/new.py"
 
 
+def test_remote_worker_file_activity_is_filtered_and_persisted_without_contents(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "monitoring_workspace_root", str(tmp_path))
+    db = TestingSession(); project = make_project(db)
+    service = monitoring.MonitoringService()
+
+    assert service.ingest_remote_file_event(db, project_id=project.id, relative_path="src/main.py",
+                                            event_type="modified", occurred_at=datetime.now(timezone.utc))
+    # Sensitive and traversal paths are rejected even though their host paths
+    # never cross the worker/control-plane boundary.
+    assert not service.ingest_remote_file_event(db, project_id=project.id, relative_path=".env",
+                                                event_type="modified")
+    assert not service.ingest_remote_file_event(db, project_id=project.id, relative_path="../outside.txt",
+                                                event_type="created")
+    db.commit()
+    event = db.query(MonitoringEvent).filter_by(project_id=project.id).one()
+    assert event.relative_path == "src/main.py"
+    assert not hasattr(event, "content")
+    db.close()
+
+
 def test_modify_debounce_persists_one_event_with_workflow_context(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "monitoring_workspace_root", str(tmp_path))
     monkeypatch.setattr(settings, "monitoring_exclude_patterns", "")

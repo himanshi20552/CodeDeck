@@ -172,6 +172,13 @@ class WorkspaceUpdate(BaseModel):
     files: dict[str, str] | None = None
 
 
+class RemoteFileActivity(BaseModel):
+    project_id: int = Field(gt=0)
+    relative_path: str = Field(min_length=1, max_length=2000)
+    event_type: str = Field(pattern="^(created|modified|deleted|moved)$")
+    occurred_at: datetime | None = None
+
+
 def _redact(message: str, max_length: int = 1000) -> str:
     message = re.sub(r"(gh[pousr]_[A-Za-z0-9_]{20,})", "[REDACTED]", message)
     return message[:max_length]
@@ -268,6 +275,16 @@ def heartbeat(payload: Heartbeat, db: Session = Depends(get_db)):
     monitoring_service.ingest_kubernetes_snapshot(db, (payload.details or {}).get("kubernetes_monitoring"))
     db.commit()
     return {"ok": True, "last_seen": row.last_seen}
+
+
+@router.post("/monitoring/events", dependencies=[Depends(_authenticate)])
+def ingest_remote_file_activity(payload: RemoteFileActivity, db: Session = Depends(get_db)):
+    recorded = monitoring_service.ingest_remote_file_event(
+        db, project_id=payload.project_id, relative_path=payload.relative_path,
+        event_type=payload.event_type, occurred_at=payload.occurred_at,
+    )
+    db.commit()
+    return {"ok": True, "recorded": recorded}
 
 
 @router.post("/jobs/claim", dependencies=[Depends(_authenticate)])

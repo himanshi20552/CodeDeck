@@ -154,6 +154,32 @@ def approval_history(project_id: int | None = None, limit: int = Query(default=1
     return {"items": [_approval_detail(db, row) for row in rows], "count": len(rows), "mode": mode}
 
 
+@router.get("/projects/{project_id}/release-status")
+def project_release_status(project_id: int, limit: int = Query(default=50, ge=1, le=100), db: Session = Depends(get_db)):
+    """Developer-safe release state for the web workspace.
+
+    This deliberately omits manager identity, comments, and the manager API's
+    detailed release summary. Decisions remain authenticated in the dedicated
+    approval endpoints, while developers can still see a production gate move
+    from awaiting approval to approved after the mobile manager acts.
+    """
+    if db.get(Project, project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    # FastAPI resolves Query to an int at runtime; preserving a plain fallback
+    # also keeps this read-only endpoint directly testable.
+    limit_value = limit if isinstance(limit, int) else 50
+    rows = db.query(ReleaseApproval).filter(ReleaseApproval.project_id == project_id).order_by(
+        ReleaseApproval.created_at.desc(), ReleaseApproval.id.desc()
+    ).limit(limit_value).all()
+    return {"items": [{
+        "id": row.id, "project_id": row.project_id, "status": row.status,
+        "decision": row.decision, "requested_at": row.requested_at.isoformat() if row.requested_at else None,
+        "decision_timestamp": row.decision_timestamp.isoformat() if row.decision_timestamp else None,
+        "staging_deployment": _deployment_summary(db.get(Deployment, row.staging_deployment_id)) if row.staging_deployment_id else None,
+        "production_deployment": _deployment_summary(db.get(Deployment, row.production_deployment_id)) if row.production_deployment_id else None,
+    } for row in rows], "count": len(rows)}
+
+
 @router.get("/approvals/{approval_id}")
 def get_approval(approval_id: int, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
     _manager_read_auth(authorization)

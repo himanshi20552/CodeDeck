@@ -31,7 +31,13 @@ def _api_error(exc: Exception) -> str:
     status = getattr(exc, "status", None)
     if status:
         return f"Kubernetes API request failed (HTTP {status})"
-    return f"Kubernetes API request failed ({type(exc).__name__})"
+    # Exception text is retained only for this worker-side diagnostics record;
+    # the Kubernetes client does not include kubeconfig credentials in these
+    # exceptions. It turns an opaque hosted-monitoring failure into an
+    # actionable configuration issue.
+    detail = str(exc).replace("\n", " ").strip()
+    suffix = f": {detail[:220]}" if detail else ""
+    return f"Kubernetes API request failed ({type(exc).__name__}){suffix}"
 
 
 def _load_client():
@@ -107,7 +113,12 @@ def collect_cluster_snapshot(namespace_projects: dict[str, int] | None = None) -
                                "source": "kubernetes", "alert_type": "unhealthy_rollout", "severity": "critical",
                                "title": "Deployment rollout is unhealthy", "message": f"{namespace}/{meta.name}: {reason or 'progress deadline exceeded'}"})
 
-        restart_threshold = settings.monitoring_restart_alert_threshold
+        # The EC2 worker can use a leaner settings module than the control
+        # plane. Monitoring must never fail simply because optional alert
+        # thresholds were added after that worker was provisioned.
+        restart_threshold = getattr(settings, "monitoring_restart_alert_threshold", 3)
+        cpu_alert_millicores = getattr(settings, "monitoring_cpu_alert_millicores", 1500)
+        memory_alert_bytes = getattr(settings, "monitoring_memory_alert_bytes", 1610612736)
         for item in pod_items:
             meta, status = item.metadata, item.status
             namespace = meta.namespace
@@ -186,7 +197,7 @@ def collect_cluster_snapshot(namespace_projects: dict[str, int] | None = None) -
                 metric_pod = next((pod for pod in pods if pod["namespace"] == ns and pod["name"] == name), None)
                 pod_usage.append({"project_id": namespace_map.get(ns), "namespace": ns, "name": name,
                                   "deployment_names": metric_pod.get("deployment_names", []) if metric_pod else [], **usage})
-                if usage["cpu_millicores"] >= settings.monitoring_cpu_alert_millicores or usage["memory_bytes"] >= settings.monitoring_memory_alert_bytes:
+                if usage["cpu_millicores"] >= cpu_alert_millicores or usage["memory_bytes"] >= memory_alert_bytes:
                     alerts.append({"fingerprint": f"resource:{ns}:{name}", "project_id": namespace_map.get(ns), "source": "kubernetes",
                                    "alert_type": "high_resource_usage", "severity": "warning", "title": "High pod resource usage",
                                    "message": f"{ns}/{name} · CPU {usage['cpu_millicores']}m · memory {usage['memory_bytes']} bytes"})

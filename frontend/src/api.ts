@@ -101,7 +101,7 @@ export type ReleaseWorkflow = {
 export type MonitoringDashboard = {
   filters: { project_id: number | null; deployment_id: number | null; since: string | null; limit: number };
   system_health: Record<string, { status: string; message?: string; sampled_at?: string | null; last_seen?: string | null }>;
-  monitoring_service: { enabled: boolean; watchdog_available: boolean; observer_running: boolean; event_processor_running: boolean; monitored_project_count: number; last_event_at: string | null; last_error: string | null; kubernetes_mode: string; kubernetes_snapshot_at: string | null; status: string };
+  monitoring_service: { enabled: boolean; watchdog_available: boolean; observer_running: boolean; event_processor_running: boolean; monitored_project_count: number; last_event_at: string | null; last_error: string | null; kubernetes_mode: string; kubernetes_snapshot_at: string | null; workspace_monitoring?: string; workspace_message?: string | null; worker_workspace_monitoring?: { status: string; observer_running: boolean; workspace_root?: string; last_event_at?: string | null; last_error?: string | null } | null; status: string };
   kubernetes: {
     status: string; message?: string; sampled_at?: string; namespaces?: string[];
     nodes?: Array<{ name: string; ready: boolean; reason?: string | null }>;
@@ -292,7 +292,11 @@ export const deployStaging = (id: number, target = 'remote') => request<{ status
 export const cancelStaging = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/staging/cancel`, { method: 'POST' });
 export const deployProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/production`, { method: 'POST' });
 export const initiateProduction = (id: number) => request<{ status: string; message: string; deployment_id?: number }>(`/api/projects/${id}/deploy/production/initiate`, { method: 'POST' });
-export const listApprovalHistory = (id: number) => request<{ items: ApprovalSummary[]; count: number }>(`/api/approvals/history?project_id=${id}&limit=50`);
+// This is intentionally the developer-safe release state, not the
+// manager-only approval history endpoint. It lets the web app show an
+// approval decision made in the separate mobile app without exposing manager
+// comments or identity.
+export const listApprovalHistory = (id: number) => request<{ items: ApprovalSummary[]; count: number }>(`/api/projects/${id}/release-status?limit=50`);
 export const approveProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/deploy/production/approve`, { method: 'POST' });
 export const rollbackProduction = (id: number) => request<{ status: string; message: string }>(`/api/projects/${id}/rollback`, { method: 'POST' });
 export const listDeployments = (id: number) => request<Deployment[]>(`/api/projects/${id}/deployments`);

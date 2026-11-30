@@ -2,7 +2,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.notifications import list_notifications, read_all_notifications, read_notification
+from app.api.notifications import clear_read_notifications, list_notifications, read_all_notifications, read_notification
 from app.db.database import Base
 from app.db.models import Notification
 from app.services.notifications import create_notification
@@ -32,4 +32,18 @@ def test_notification_events_are_deduplicated_and_read_state_persists():
     db.add(second); db.commit()
     assert read_all_notifications(db)["marked_read"] == 1
     assert list_notifications(unread_only=True, limit=20, db=db)["unread_count"] == 0
+    db.close()
+
+
+def test_clear_read_notifications_keeps_unread_items():
+    db = Session()
+    read = Notification(event_key="read-copy", notification_type="deployment_failed", severity="warning", title="Read", message="old")
+    unread = Notification(event_key="unread-copy", notification_type="approval_requested", severity="info", title="Unread", message="new")
+    db.add_all([read, unread]); db.commit()
+    read_notification(read.id, db)
+
+    assert clear_read_notifications(db)["cleared"] >= 1
+    listing = list_notifications(unread_only=False, limit=20, db=db)
+    assert any(item["id"] == unread.id for item in listing["items"])
+    assert all(item["id"] != read.id for item in listing["items"])
     db.close()

@@ -205,6 +205,45 @@ def test_worker_forces_remote_deployment_target(monkeypatch):
     assert deployment_target() == "local"
 
 
+def test_worker_dispatches_analysis_jobs_without_a_namespace(monkeypatch):
+    import app.graph.workflow as graph_workflow
+
+    captured = {}
+    calls = []
+
+    class FakeClient:
+        _state_lock = threading.Lock()
+        active_job_id = None
+
+        def post(self, path, payload):
+            calls.append((path, payload))
+            return {"ok": True}
+
+    def fake_analysis(**kwargs):
+        captured.update(kwargs)
+        kwargs["persistence_sink"]({"operation": "pipeline_step", "project_id": kwargs["project_id"],
+                                    "name": "Repository Analysis", "status": "completed"})
+        return {"status": "completed", "errors": []}
+
+    monkeypatch.setattr(graph_workflow, "run_analysis_workflow", fake_analysis)
+    client = FakeClient()
+    runner._execute(client, {
+        "id": 22,
+        "operation": "analysis",
+        "project_id": 40,
+        "repository_url": "https://example.com/repo.git",
+        "repository_name": "repo",
+    })
+
+    assert captured["project_id"] == 40
+    assert captured["repository_url"] == "https://example.com/repo.git"
+    assert any(path.endswith("/workspace-update") for path, _ in calls)
+    assert calls[-1] == ("/api/worker/jobs/22/complete", {
+        "status": "SUCCEEDED", "result": {"workflow_status": "completed"}
+    })
+    assert client.active_job_id is None
+
+
 def test_worker_client_retries_transient_503(monkeypatch):
     client = runner.WorkerClient.__new__(runner.WorkerClient)
     responses = [

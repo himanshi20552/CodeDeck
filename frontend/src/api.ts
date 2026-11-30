@@ -136,6 +136,10 @@ export async function markAllNotificationsRead(): Promise<{ marked_read: number 
   return request('/api/notifications/read-all', { method: 'POST' });
 }
 
+export async function clearReadNotifications(): Promise<{ cleared: number }> {
+  return request('/api/notifications/read', { method: 'DELETE' });
+}
+
 export type SearchSource = {
   path: string;
   snippet: string;
@@ -210,6 +214,8 @@ export type ApprovalSummary = {
   id: number; project_id: number; status: string; decision: string | null;
   comments: string | null; requested_at: string | null; decision_timestamp: string | null;
   demo_mode?: boolean;
+  staging_deployment?: { id: number; status: string; environment: string; version: string } | null;
+  production_deployment?: { id: number; status: string; environment: string; version: string } | null;
 };
 
 export type AutoscalingConfiguration = {

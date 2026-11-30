@@ -677,8 +677,16 @@ def complete_job(job_id: int, update: Completion, db: Session = Depends(get_db))
                 Deployment.status == "SUCCEEDED",
             ).count()
             project.status = "staging_healthy" if other_success else "ready"
-        else:
-            project.status = "staging_healthy" if update.status == "SUCCEEDED" else "staging_failed"
+        elif row.deployment_type == "remote_staging":
+            # A delayed completion from an earlier attempt must not overwrite
+            # the state of the newer staged/approved release shown to users.
+            latest_staging = db.query(Deployment).filter(
+                Deployment.project_id == row.project_id,
+                Deployment.deployment_type == "remote_staging",
+            ).order_by(Deployment.created_at.desc(), Deployment.id.desc()).first()
+            release_state = project.status in {"release_awaiting_approval", "release_approved", "production_deploying", "production_healthy"}
+            if latest_staging and latest_staging.id == row.id and not release_state:
+                project.status = "staging_healthy" if update.status == "SUCCEEDED" else "staging_failed"
     if row.deployment_type != "remote_autoscaling":
         upsert_step(
             db,

@@ -164,7 +164,11 @@ def _java_dockerfile(port: int, package_manager: str, framework: str) -> str:
     else:
         # A checked-in mvnw without .mvn/wrapper is not a usable wrapper.
         # The Maven builder image includes Maven, so fall back to it.
-        build_command = "if [ -f mvnw ] && [ -f .mvn/wrapper/maven-wrapper.properties ] && [ -f .mvn/wrapper/maven-wrapper.jar ]; then chmod +x mvnw && ./mvnw -B -DskipTests package; else mvn -B -DskipTests package; fi"
+        # Several older Spring guides still pin JavaFX to the removed
+        # 11.0.0-SNAPSHOT Sonatype artifact.  Maven cannot retrieve that
+        # artifact any more.  Override only this known OpenJFX compatibility
+        # property; do not mask unrelated dependency-resolution failures.
+        build_command = "if [ -f pom.xml ] && grep -q 'org.openjfx' pom.xml && grep -q '11.0.0-SNAPSHOT' pom.xml; then sed -i 's|11.0.0-SNAPSHOT|11.0.2|g' pom.xml; fi; if [ -f mvnw ] && [ -f .mvn/wrapper/maven-wrapper.properties ] && [ -f .mvn/wrapper/maven-wrapper.jar ]; then chmod +x mvnw && ./mvnw -B -DskipTests package; else mvn -B -DskipTests package; fi"
         jar_path = "target"
         builder = "maven:3.9-eclipse-temurin-21"
     if framework != "Spring Boot" and package_manager == "gradle":

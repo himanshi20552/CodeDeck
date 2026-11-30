@@ -49,7 +49,12 @@ export default function App() {
       if (polling.current) return;
       polling.current = true;
       try {
-        const response = await api.pendingApprovals();
+        const [approvalResult, notificationResult] = await Promise.allSettled([
+          api.pendingApprovals(),
+          api.notifications(),
+        ]);
+        if (approvalResult.status !== "fulfilled") throw approvalResult.reason;
+        const response = approvalResult.value;
         if (!active) return;
         const items = Array.isArray(response.items) ? response.items : [];
         const newlyPending = findNewApprovalRequests(knownApprovalIds.current, items);
@@ -65,9 +70,8 @@ export default function App() {
             { text: "Review", onPress: () => setView({ kind: "review", approvalId: latest.id }) },
           ]);
         }
-        try {
-          const inbox = await api.notifications();
-          if (!active) return;
+        if (notificationResult.status === "fulfilled") {
+          const inbox = notificationResult.value;
           const previous = knownNotificationIds.current;
           const newlyCreated = previous === null ? [] : inbox.items.filter(item => !previous.includes(item.id) && item.type !== "approval_requested");
           knownNotificationIds.current = inbox.items.map(item => item.id);
@@ -76,8 +80,6 @@ export default function App() {
             const item = newlyCreated[0];
             Alert.alert(item.title, item.message, [{ text: "Later", style: "cancel" }, { text: "Open activity", onPress: () => navigate("activity") }]);
           }
-        } catch {
-          // The activity screen reports the actual notification API error.
         }
       } catch (error) {
         // The inbox shows the backend's real auth/network error. Avoid repeated popups here.

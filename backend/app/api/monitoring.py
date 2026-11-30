@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
+import resource
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
@@ -13,10 +16,26 @@ from app.services.monitoring import monitoring_service
 from app.services.observability import redact_text
 
 router = APIRouter(prefix="/api/monitoring", tags=["monitoring"])
+_PROCESS_STARTED_AT = time.time()
 
 
 def _time(value):
     return value.isoformat() if value else None
+
+
+def _codedeck_runtime_health() -> dict:
+    """Small, dependency-free health sample for the CodeDeck API process."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    # Linux reports ru_maxrss in KiB; CodeDeck runs in a Linux container.
+    rss_bytes = int(usage.ru_maxrss) * 1024
+    return {
+        "status": "available",
+        "message": (
+            f"API process up for {int(time.time() - _PROCESS_STARTED_AT)}s · "
+            f"CPU {usage.ru_utime + usage.ru_stime:.2f}s · memory peak {rss_bytes // (1024 * 1024)} MiB"
+        ),
+        "sampled_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def _deployment_event(row: Deployment) -> dict:
@@ -145,6 +164,7 @@ def monitoring_dashboard(
         "filters": {"project_id": effective_project_id, "deployment_id": deployment_id, "since": _time(since), "limit": limit},
         "system_health": {
             "backend": {"status": "available", "message": "Monitoring API is responding"},
+            "codedeck_runtime": _codedeck_runtime_health(),
             "database": database_health,
             "remote_worker": {"status": "available" if worker_online else "unavailable", "last_seen": worker_last_seen,
                               "message": "Worker heartbeat current" if worker_online else "Remote worker is offline"} if settings.deployment_target == "remote" else {"status": "not_required", "message": "Local Kubernetes target"},

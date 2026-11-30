@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import os
 from datetime import datetime, timezone
 
 from app.core.config import settings
@@ -36,7 +37,12 @@ def _api_error(exc: Exception) -> str:
 def _load_client():
     from kubernetes import client, config
 
-    config_file = settings.kubeconfig or ("/etc/rancher/k3s/k3s.yaml" if settings.deployment_target == "remote" else None)
+    # A remote worker receives KUBECONFIG from systemd.  Prefer that explicit
+    # worker value before the root-owned K3s default, even when its older
+    # Settings model does not expose the field yet.
+    config_file = settings.kubeconfig or os.environ.get("KUBECONFIG") or (
+        "/etc/rancher/k3s/k3s.yaml" if settings.deployment_target == "remote" else None
+    )
     if config_file:
         config.load_kube_config(config_file=config_file, persist_config=False)
     else:
@@ -206,7 +212,10 @@ def collect_cluster_snapshot(namespace_projects: dict[str, int] | None = None) -
 class CachedClusterSampler:
     """Rate-limit Kubernetes API polling while worker heartbeats run more often."""
     def __init__(self, interval_seconds: int | None = None):
-        self.interval = interval_seconds or settings.monitoring_kubernetes_interval_seconds
+        # Remote workers can intentionally run a smaller, older settings
+        # module than the control plane.  Keep monitoring optional there
+        # instead of preventing deployment/analysis jobs from starting.
+        self.interval = interval_seconds or getattr(settings, "monitoring_kubernetes_interval_seconds", 30)
         self._lock = threading.Lock()
         self._sampled_at = 0.0
         self._snapshot: dict | None = None

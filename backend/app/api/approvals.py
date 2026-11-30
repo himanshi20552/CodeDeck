@@ -190,13 +190,17 @@ def _decision(approval_id: int, decision: str, body: DecisionRequest, background
             # Demo approval is a persisted review decision only. No Kubernetes
             # or worker operation is enqueued from the unauthenticated demo.
             if project:
-                project.status = "staging_healthy" if decision == "approved" else "release_rejected"
+                project.status = "release_approved" if decision == "approved" else "release_rejected"
             upsert_step(db, approval.project_id, "Production", "skipped" if decision == "approved" else "warning",
                         result="Demo approval recorded; production promotion was not started" if decision == "approved"
                         else "Release rejected in demo mode; production deployment was not started")
         elif decision == "approved":
             if project:
-                project.status = "staging_healthy"
+                # The staged candidate remains available, but the project now
+                # has a distinct release state. This prevents the UI from
+                # presenting a completed staging release as merely "staging
+                # healthy" after a manager has approved it.
+                project.status = "release_approved"
             upsert_step(db, approval.project_id, "Production", "pending", result=f"Release approved by {actor}; awaiting production initiation")
         else:
             if project:

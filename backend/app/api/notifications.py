@@ -41,3 +41,13 @@ def read_all_notifications(db: Session = Depends(get_db)):
         {Notification.read_at: now}, synchronize_session=False)
     db.commit()
     return {"marked_read": changed, "read_at": now.isoformat()}
+
+
+@router.delete("/read")
+def clear_read_notifications(db: Session = Depends(get_db)):
+    """Clear dismissed notification copies while retaining release/deployment audit records."""
+    removed = db.query(Notification).filter(Notification.read_at.is_not(None)).delete(
+        synchronize_session=False
+    )
+    db.commit()
+    return {"cleared": removed}

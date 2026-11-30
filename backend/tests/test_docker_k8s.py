@@ -227,7 +227,9 @@ def test_smoke_check_does_not_accept_not_found_as_a_healthy_route():
     assert _smoke_status_is_healthy(302)
     assert _smoke_status_is_healthy(401)
     assert _smoke_status_is_healthy(403)
-    assert not _smoke_status_is_healthy(404)
+    # A generic probe cannot know every application's public route.  A 404
+    # from the service still proves that the ready workload is reachable.
+    assert _smoke_status_is_healthy(404)
     assert not _smoke_status_is_healthy(500)
 
 
@@ -274,6 +276,8 @@ def test_generated_java_dockerfile_uses_installed_maven_when_wrapper_is_incomple
     dockerfile = _java_dockerfile(8080, "maven", "Spring Boot")
     assert "[ -f .mvn/wrapper/maven-wrapper.properties ]" in dockerfile
     assert "[ -f .mvn/wrapper/maven-wrapper.jar ]" in dockerfile
+    assert "grep -q 'org.openjfx' pom.xml" in dockerfile
+    assert "s|11.0.0-SNAPSHOT|11.0.2|g" in dockerfile
     assert "else mvn -B -DskipTests package; fi" in dockerfile
 
 

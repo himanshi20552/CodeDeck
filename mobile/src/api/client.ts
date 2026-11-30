@@ -59,4 +59,5 @@ export const api = {
   notifications: () => request<{ items: import("../types").NotificationItem[]; unread_count: number }>("/api/notifications?limit=100"),
   readNotification: (notificationId: number) => request<import("../types").NotificationItem>(`/api/notifications/${notificationId}/read`, { method: "POST" }),
   readAllNotifications: () => request<{ marked_read: number }>("/api/notifications/read-all", { method: "POST" }),
+  clearReadNotifications: () => request<{ cleared: number }>("/api/notifications/read", { method: "DELETE" }),
 };

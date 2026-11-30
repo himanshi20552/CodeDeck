@@ -258,6 +258,12 @@ button { -webkit-tap-highlight-color: transparent; }
 .codedeck-sidebar .nav-icon { display: inline-grid; width: 20px; flex: 0 0 20px; place-items: center; color: #7e8ca8; }
 .codedeck-sidebar nav button[aria-current="page"] .nav-icon { color: #a5b4fc; }
 .codedeck-sidebar .sidebar-project { background: rgb(20 29 50 / 42%); }
+.global-monitoring-button { border: 1px solid rgb(129 140 248 / 18%); border-radius: 8px; color: #aab6ca; background: rgb(30 41 59 / 28%); text-align: left; }
+.global-monitoring-button:hover { border-color: rgb(167 139 250 / 42%); background: rgb(91 33 182 / 14%); color: #f1f5f9; }
+.global-monitoring-button.active { border-color: rgb(167 139 250 / 55%); background: rgb(124 58 237 / 18%); color: #ede9fe; }
+.global-monitoring-button .nav-item-label { display: grid; gap: 1px; min-width: 0; }
+.global-monitoring-button small { color: #8492aa; font-size: 9px; }
+.sidebar-collapsed .global-monitoring-button { justify-content: center; padding: 10px 6px; }
 .sidebar-collapsed .nav-icon { font-size: 17px; }
 .header-search summary { min-height: 34px; color: #94a3b8; }
 .header-search summary:hover { border-color: #3d4b68; color: #e2e8f0; }

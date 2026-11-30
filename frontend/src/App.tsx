@@ -3,7 +3,7 @@ import ArchitectureGraph from './ArchitectureGraph'
 import {
   askRepositoryQuestion, cancelStaging, cleanupDeployment, configureAutoscaling, disableAutoscaling, getAutoscaling, clearProjectWorkspace, deleteProject, createProject,
   deployProduction, initiateProduction, listApprovalHistory, deployStaging, getAnalysis,
-  getFiles, getHealth, getMonitoringDashboard, getNotifications, markAllNotificationsRead, markNotificationRead, getPipeline, getProject, getSystemStatus,
+  getFiles, getHealth, getMonitoringDashboard, getNotifications, markAllNotificationsRead, markNotificationRead, clearReadNotifications, getPipeline, getProject, getSystemStatus,
   listDeployments, listProjects,
   startAnalysis,
   type Analysis, type ApprovalSummary, type Deployment, type GeneratedFile,
@@ -25,7 +25,6 @@ const NAV_GROUPS: { label: string; items: { id: Page; label: string; icon: strin
   { label: 'Engineering', items: [
     { id: 'docker', label: 'Build & Container', icon: '▣' },
     { id: 'kubernetes', label: 'Deployments', icon: '⇧' },
-    { id: 'monitoring', label: 'Monitoring', icon: '◉' },
     { id: 'logs', label: 'Activity', icon: '≡' },
   ] },
 ]
@@ -686,6 +685,10 @@ export default function App() {
   const latestStagingDeployment = deployments.find(d => ['remote_staging', 'staging'].includes(d.deployment_type))
   const latestApproval = approvalHistory[0]
   const stagingSucceeded = ['SUCCEEDED', 'healthy', 'staging_healthy'].includes(latestStagingDeployment?.status ?? '')
+  const approvalForCurrentStaging = latestStagingDeployment
+    ? approvalHistory.find(approval => approval.staging_deployment?.id === latestStagingDeployment.id)
+    : undefined
+  const releaseApproved = approvalForCurrentStaging?.status === 'Approved' || selected?.status === 'release_approved'
   const stagingForCurrentAnalysis = Boolean(stagingSucceeded && analysis?.created_at && latestStagingDeployment?.created_at &&
     new Date(latestStagingDeployment.created_at).getTime() >= new Date(analysis.created_at).getTime())
   const latestDeploymentImage = (latestDeployment?.details as { image?: string } | null)?.image
@@ -725,7 +728,7 @@ export default function App() {
             <div className="text-xs text-zinc-600">None loaded</div>
           )}
           <div className={`mt-1 text-[10px] font-mono ${
-            selected?.status === 'ready' || selected?.status === 'staging_healthy'
+            selected?.status === 'ready' || selected?.status === 'staging_healthy' || selected?.status === 'release_approved'
               ? 'text-emerald-500' : selected?.status === 'failed' ? 'text-red-500'
               : selected?.status === 'analyzing' || selected?.status === 'deploying' ? 'text-yellow-500'
               : 'text-zinc-600'
@@ -757,6 +760,20 @@ export default function App() {
             ))}
           </div>)}
         </nav>
+
+        {/* Platform-wide health belongs outside the selected-repository workflow. */}
+        <div className="border-t border-zinc-800 px-2 py-3">
+          <button
+            type="button"
+            onClick={() => { setHeaderMenu(null); setPage('monitoring') }}
+            className={`global-monitoring-button flex w-full items-center gap-2.5 px-3 py-2 text-xs ${page === 'monitoring' ? 'active' : ''}`}
+            aria-current={page === 'monitoring' ? 'page' : undefined}
+            title={sidebarCollapsed ? 'Platform monitoring' : undefined}
+          >
+            <span className="nav-icon" aria-hidden="true"><NavGlyph id="monitoring" /></span>
+            <span className="nav-item-label"><strong>Platform monitoring</strong><small>CodeDeck & cluster health</small></span>
+          </button>
+        </div>
 
         {/* API status */}
         <div className="border-t border-zinc-800 px-4 py-3">
@@ -793,10 +810,16 @@ export default function App() {
               {headerMenu === 'notifications' && <div id="notifications-menu" role="dialog" aria-label="Notifications" className="header-menu-panel absolute right-0 mt-2 max-h-[70vh] w-[min(24rem,calc(100vw-5rem))] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-2 shadow-xl">
                 <div className="flex items-center justify-between border-b border-zinc-100 px-2 py-2">
                   <strong className="text-xs text-zinc-900">Notifications</strong>
-                  {notificationUnread > 0 && <button className="text-[10px] font-semibold text-violet-800" onClick={async () => {
-                    try { await markAllNotificationsRead(); setNotifications(items => items.map(item => ({ ...item, read_at: new Date().toISOString() }))); setNotificationUnread(0) }
-                    catch (err) { setNotificationsError(err instanceof Error ? err.message : 'Could not update notifications.') }
-                  }}>Mark all read</button>}
+                  <div className="flex items-center gap-3">
+                    {notificationUnread > 0 && <button className="text-[10px] font-semibold text-violet-800" onClick={async () => {
+                      try { await markAllNotificationsRead(); setNotifications(items => items.map(item => ({ ...item, read_at: new Date().toISOString() }))); setNotificationUnread(0) }
+                      catch (err) { setNotificationsError(err instanceof Error ? err.message : 'Could not update notifications.') }
+                    }}>Mark all read</button>}
+                    {notifications.some(item => item.read_at) && <button className="text-[10px] font-semibold text-zinc-600 hover:text-zinc-950" onClick={async () => {
+                      try { await clearReadNotifications(); setNotifications(items => items.filter(item => !item.read_at)) }
+                      catch (err) { setNotificationsError(err instanceof Error ? err.message : 'Could not clear older notifications.') }
+                    }}>Clear read</button>}
+                  </div>
                 </div>
                 {notificationsError ? <p role="alert" className="px-2 py-3 text-xs text-red-700">{notificationsError}</p>
                   : notificationsLoading && notifications.length === 0 ? <p className="px-2 py-3 text-xs text-zinc-600">Loading notifications…</p>
@@ -910,12 +933,12 @@ export default function App() {
                     <button key={project.id} onClick={() => loadProject(project, true).catch(err => setError(String(err.message || err)))} className={`project-row ${selected?.id === project.id ? 'selected' : ''}`}>
                       <span className="project-avatar" aria-hidden="true">{project.repository_name.slice(0, 1).toUpperCase()}</span>
                       <span className="project-main"><strong>{project.repository_name}</strong><small>{project.repository_url.replace(/^https?:\/\//, '')}</small></span>
-                      <span className={`project-status ${project.status === 'ready' || project.status === 'staging_healthy' ? 'healthy' : project.status === 'failed' ? 'failed' : ''}`}><i />{project.status.replaceAll('_', ' ')}</span>
+                      <span className={`project-status ${project.status === 'ready' || project.status === 'staging_healthy' || project.status === 'release_approved' ? 'healthy' : project.status === 'failed' ? 'failed' : ''}`}><i />{project.status === 'release_approved' ? 'release approved by manager' : project.status.replaceAll('_', ' ')}</span>
                       <span className="project-date">{project.created_at ? new Date(project.created_at).toLocaleDateString() : '—'}</span>
                       <span className="project-arrow">›</span>
                     </button>
                   ))}</div> : <div className="dashboard-empty"><span>⌘</span><strong>No repositories connected</strong><p>Connect a repository to start analysis and delivery.</p></div>}
-                  {projects.length > 8 && <button className="panel-link" onClick={() => { const search = document.querySelector<HTMLDetailsElement>('.header-search'); search?.setAttribute('open', ''); search?.querySelector('input')?.focus() }}>Search all projects <span>→</span></button>}
+                  {projects.length > 8 && <button className="panel-link" onClick={() => { setHeaderMenu('search'); setProjectSearch('') }}>Search all projects <span>→</span></button>}
                 </section>
 
                 <section className="dashboard-panel health-panel">
@@ -1378,13 +1401,13 @@ export default function App() {
                     )
                   })}
 
-                  {selected.status === 'staging_healthy' && deploymentTarget === systemStatus?.deployment_target && !latestApproval && (
+                  {stagingSucceeded && deploymentTarget === systemStatus?.deployment_target && !approvalForCurrentStaging && (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-800/40 bg-sky-950/20 p-4">
                       <div><div className="text-sm font-semibold text-sky-200">Staging is ready for review</div><p className="mt-1 text-xs text-zinc-400">Send this release to the manager approval inbox. Production will remain gated until a manager decides.</p></div>
                       <button onClick={onRequestReleaseApproval} disabled={deployingProd} className="rounded bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50">{deployingProd ? 'Sending request…' : 'Request manager approval'}</button>
                     </div>
                   )}
-                  {selected.status === 'staging_healthy' && latestApproval?.status === 'Approved' && (
+                  {releaseApproved && approvalForCurrentStaging?.status === 'Approved' && (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-violet-800/40 bg-violet-950/20 p-4">
                       <div><div className="text-sm font-semibold text-violet-200">Manager approved this release</div><p className="mt-1 text-xs text-zinc-400">Production has not started. Review the approved staging image, then initiate promotion when ready.</p></div>
                       <button onClick={onInitiateProduction} disabled={deployingProd} className="rounded bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-600 disabled:opacity-50">{deployingProd ? 'Starting production…' : 'Initiate production'}</button>
@@ -1464,7 +1487,7 @@ export default function App() {
                         {cancelingStaging || selected.status === 'staging_cancel_requested' ? 'Canceling Staging…' : 'Cancel Staging'}
                       </button>
                     )}
-                    {(deploymentTarget === 'local' && ['staging_healthy'].includes(selected.status)) && (
+                    {(deploymentTarget === 'local' && ['staging_healthy', 'release_approved'].includes(selected.status)) && (
                       <a
                         href={`/api/projects/${selected.id}/preview/docs`}
                         target="_blank"
@@ -1475,7 +1498,7 @@ export default function App() {
                         <span className="text-[10px] opacity-75">↗</span>
                       </a>
                     )}
-                    {deploymentTarget === 'remote' && remoteApplicationUrl && selected.status === 'staging_healthy' && (
+                    {deploymentTarget === 'remote' && remoteApplicationUrl && ['staging_healthy', 'release_approved'].includes(selected.status) && (
                       <a href={remoteApplicationUrl} target="_blank" rel="noopener noreferrer" className="rounded bg-purple-700 px-4 py-2 text-xs font-medium text-white hover:bg-purple-600">
                         Open Deployed Application
                       </a>

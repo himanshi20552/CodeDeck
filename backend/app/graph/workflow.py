@@ -219,6 +219,10 @@ def repository_intelligence_node(state: DeployMindState) -> DeployMindState:
     project_id = state["project_id"]
     repo_path = state.get("repository_path") or ""
     analysis = dict(state.get("analysis") or {})
+    # The index/recommendation helpers use this value when they need to refresh
+    # repository metadata.  Keeping it in the persisted analysis avoids a
+    # second lookup with an empty URL on remote workers.
+    analysis["repository_url"] = state.get("repository_url") or ""
     errors = list(state.get("errors") or [])
     _mark_step(project_id, "Repository Intelligence", "running")
     try:

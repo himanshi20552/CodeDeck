@@ -148,7 +148,7 @@ def test_demo_approval_is_audited_without_starting_production(monkeypatch):
     assert decision_event.details["demo_mode"] is True
     assert decision_event.details["identity_verified"] is False
     assert not queued.tasks
-    assert project.status == "staging_healthy"
+    assert project.status == "release_approved"
     workflow = analysis_api.get_release_workflow(project.id, db)
     assert workflow["release"]["approval_status"] == "Approved"
     production_stage = next(stage for stage in workflow["stages"] if stage["id"] == "production")

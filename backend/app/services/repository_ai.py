@@ -62,9 +62,10 @@ def _get_openai_class():
                 _openai_import_checked = True
     return _openai_class
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
-LEGACY_EMBEDDING_DIMENSIONS = 192
+HASH_EMBEDDING_MODEL = "token-hash-v1"
+HASH_EMBEDDING_DIMENSIONS = 192
 MAX_FILE_SIZE = 180_000
 CHUNK_SIZE = 1400
 CHUNK_OVERLAP = 220
@@ -158,6 +159,7 @@ class RepositoryIndexMetadata(BaseModel):
     indexed_at: str
     files: list[str] = Field(default_factory=list)
     embedding_model: str | None = None
+    embedding_backend: str = "none"
     semantic_available: bool = False
     corpus_fingerprint: str = ""
 
@@ -234,10 +236,15 @@ def _iter_repository_files(root: Path):
 
 
 def _tokenize(text: str) -> list[str]:
-    return re.findall(r"[a-zA-Z_][a-zA-Z0-9_./:-]{1,63}", text.lower())
+    """Tokenize source identifiers and meaningful numeric configuration values.
+
+    Ports such as ``8000`` are repository facts too; the earlier tokenizer
+    discarded them, making otherwise grounded port questions needlessly fail.
+    """
+    return re.findall(r"[a-zA-Z_][a-zA-Z0-9_./:-]{1,63}|(?<!\w)\d{2,5}(?!\w)", text.lower())
 
 
-def _hash_embedding(text: str, dimensions: int = LEGACY_EMBEDDING_DIMENSIONS) -> list[float]:
+def _hash_embedding(text: str, dimensions: int = HASH_EMBEDDING_DIMENSIONS) -> list[float]:
     vec = [0.0] * dimensions
     for token, count in Counter(_tokenize(text)).items():
         idx = int(hashlib.sha256(token.encode("utf-8")).hexdigest(), 16) % dimensions
@@ -331,6 +338,7 @@ def _build_repository_index(repo_path: str | Path, project_id: int, repository_u
         chunks.extend(chunk.model_dump() for chunk in file_chunks)
 
     semantic_available = False
+    embedding_backend = "none"
     try:
         if not settings.semantic_embeddings_enabled:
             raise RuntimeError("semantic embeddings disabled by configuration")
@@ -363,8 +371,17 @@ def _build_repository_index(repo_path: str | Path, project_id: int, repository_u
             for item, vector in zip(missing, vectors):
                 item["embedding"] = [float(value) for value in vector]
             semantic_available = all(bool(item.get("embedding")) for item in chunks)
+            embedding_backend = "fastembed" if semantic_available else "none"
     except Exception as exc:
-        logger.warning("Semantic embeddings unavailable; indexing lexical BM25 only (%s)", type(exc).__name__)
+        # This deterministic local fallback keeps retrieval useful when the
+        # worker cannot download or load the optional FastEmbed model. It is
+        # not presented as a semantic model: it complements BM25 with a second
+        # normalized token-vector ranking for reciprocal-rank fusion.
+        for item in chunks:
+            item["embedding"] = _hash_embedding(item["content"])
+        semantic_available = bool(chunks)
+        embedding_backend = "hash" if chunks else "none"
+        logger.warning("FastEmbed unavailable; using local token-hash vectors (%s)", type(exc).__name__)
 
     fingerprint = hashlib.sha256(
         "\n".join(f"{item['path']}:{item['chunk_id']}" for item in chunks).encode("utf-8")
@@ -376,7 +393,9 @@ def _build_repository_index(repo_path: str | Path, project_id: int, repository_u
         file_count=len(files),
         indexed_at=datetime.utcnow().isoformat() + "Z",
         files=sorted(files)[:400],
-        embedding_model=EMBEDDING_MODEL if semantic_available else None,
+        embedding_model=(EMBEDDING_MODEL if embedding_backend == "fastembed"
+                         else HASH_EMBEDDING_MODEL if embedding_backend == "hash" else None),
+        embedding_backend=embedding_backend,
         semantic_available=semantic_available,
         corpus_fingerprint=fingerprint,
     )
@@ -472,10 +491,15 @@ def _semantic_rank(chunks: list[RepositoryChunk], query: str) -> list[int]:
     if not compatible:
         return []
     try:
-        vector = list(_get_embedding_model().query_embed(
-            ["Represent this sentence for searching relevant passages: " + query]
-        ))[0]
-        qvector = [float(value) for value in vector]
+        # Hash vectors are deliberately local and deterministic. FastEmbed
+        # vectors remain the preferred semantic route whenever they exist.
+        if len(chunks[compatible[0]].embedding) == HASH_EMBEDDING_DIMENSIONS:
+            qvector = _hash_embedding(query)
+        else:
+            vector = list(_get_embedding_model().query_embed(
+                ["Represent this sentence for searching relevant passages: " + query]
+            ))[0]
+            qvector = [float(value) for value in vector]
         scored = sorted(
             (( _cosine(qvector, chunks[index].embedding), index) for index in compatible),
             reverse=True,
@@ -502,15 +526,70 @@ def _query_symbols(query: str) -> set[str]:
     return {symbol.lower() for symbol in symbols if symbol.lower() not in generic}
 
 
-def search_repository(project_id: int, query: str, limit: int = 4) -> list[SearchResult]:
+def _expanded_query(query: str, analysis: dict | None) -> str:
+    """Add persisted analysis facts only to locate their supporting source.
+
+    This never answers from metadata alone: the extra terms merely allow BM25
+    and the local vector ranker to retrieve the file that demonstrates it.
+    """
+    if not analysis:
+        return query
+    lowered = query.lower()
+    additions: list[str] = []
+    if "framework" in lowered and analysis.get("framework"):
+        additions.append(str(analysis["framework"]))
+    if "language" in lowered and analysis.get("language"):
+        additions.append(str(analysis["language"]))
+    if any(word in lowered for word in ("port", "listen", "expose")) and analysis.get("port"):
+        additions.extend((str(analysis["port"]), "port listen expose"))
+    if any(word in lowered for word in ("package", "dependency", "dependencies")) and analysis.get("package_manager"):
+        additions.append(str(analysis["package_manager"]))
+    if any(word in lowered for word in ("entrypoint", "entry point", "start command", "startup")) and analysis.get("entrypoint"):
+        additions.append(str(analysis["entrypoint"]))
+    return " ".join([query, *additions])
+
+
+def _fallback_evidence(chunks: list[RepositoryChunk], question: str, analysis: dict, limit: int) -> list[SearchResult]:
+    """Return conservative configuration evidence for recognised fact questions."""
+    lowered = question.lower()
+    recognised = any(word in lowered for word in (
+        "framework", "language", "port", "entrypoint", "entry point", "dependency", "dependencies",
+        "package", "database", "docker", "kubernetes", "health", "route", "authentication", "auth",
+    ))
+    if not recognised:
+        return []
+
+    preference = ("requirements", "pyproject", "package.json", "pom.xml", "build.gradle", "dockerfile",
+                  "docker-compose", "main.", "app.", "server.", "readme")
+    facts = _tokenize(_expanded_query(question, analysis))
+    scored: list[tuple[float, int]] = []
+    for index, chunk in enumerate(chunks):
+        text_terms = set(_tokenize(f"{chunk.path} {chunk.content}"))
+        fact_score = sum(1 for term in facts if term in text_terms)
+        path_score = sum(1 for item in preference if item in chunk.path.lower())
+        if fact_score or path_score:
+            scored.append((fact_score * 10 + path_score, index))
+    output: list[SearchResult] = []
+    for score, index in sorted(scored, reverse=True):
+        chunk = chunks[index]
+        output.append(SearchResult(path=chunk.path, snippet=_trim_snippet(chunk.content), score=round(score, 6),
+                                   line_start=chunk.line_start, line_end=chunk.line_end,
+                                   retrieval_method="evidence_fallback"))
+        if len(output) >= limit:
+            break
+    return output
+
+
+def search_repository(project_id: int, query: str, limit: int = 4, analysis: dict | None = None) -> list[SearchResult]:
     chunks = _all_chunks(project_id)
     if not chunks:
         return []
     corpus_terms = set(_tokenize(" ".join(f"{chunk.path} {chunk.content}" for chunk in chunks)))
     if any(symbol not in corpus_terms for symbol in _query_symbols(query)):
         return []
-    lexical = _bm25_rank(chunks, query)
-    semantic = _semantic_rank(chunks, query)
+    expanded_query = _expanded_query(query, analysis)
+    lexical = _bm25_rank(chunks, expanded_query)
+    semantic = _semantic_rank(chunks, expanded_query)
     ranks: dict[int, float] = {}
     for ranking in (semantic, lexical):
         for rank, index in enumerate(ranking, start=1):
@@ -534,7 +613,7 @@ def search_repository(project_id: int, query: str, limit: int = 4) -> list[Searc
         ))
         if len(output) >= limit:
             break
-    return output
+    return output or (_fallback_evidence(chunks, query, analysis, limit) if analysis else [])
 
 
 def get_active_ai_provider() -> dict[str, str]:
@@ -828,7 +907,7 @@ def answer_repository_question(project_id: int, question: str, analysis: dict,
     ensure_repository_index(project_id, analysis.get("repository_url", ""))
     retrieval_started = time.perf_counter()
     with measure_operation("repository_retrieval"):
-        sources = search_repository(project_id, question, limit=4)
+        sources = search_repository(project_id, question, limit=4, analysis=analysis)
     retrieval_latency_ms = round((time.perf_counter() - retrieval_started) * 1000, 2)
     signals = _collect_signals(project_id, analysis)
 
@@ -906,7 +985,7 @@ def generate_deployment_recommendation(project_id: int, analysis: dict) -> Deplo
     ensure_repository_index(project_id, analysis.get("repository_url", ""))
     signals = _collect_signals(project_id, analysis)
     chunks = _all_chunks(project_id)
-    sources = search_repository(project_id, "health endpoint docker kubernetes deployment database", limit=4)
+    sources = search_repository(project_id, "health endpoint docker kubernetes deployment database", limit=4, analysis=analysis)
 
     issues: list[str] = []
     if signals.get("database"):

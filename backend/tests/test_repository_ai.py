@@ -54,6 +54,33 @@ def test_repository_index_and_search(tmp_path: Path, monkeypatch):
     assert any("/health" in hit.snippet or "health" in hit.path.lower() for hit in hits)
 
 
+def test_offline_hash_hybrid_retrieval_answers_framework_and_port_questions(tmp_path: Path, monkeypatch):
+    """A worker without a downloaded embedding model must still answer facts."""
+    workspace = tmp_path / "workspace"
+    monkeypatch.setattr("app.services.repository_ai.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("app.services.repository_ai.settings.semantic_embeddings_enabled", False)
+    repo = _sample_repo(tmp_path)
+    analysis = {
+        "framework": "FastAPI",
+        "language": "Python",
+        "package_manager": "pip",
+        "entrypoint": "app.main:app",
+        "port": 8000,
+        "repository_url": "https://github.com/acme/demo",
+    }
+
+    metadata = build_repository_index(repo, project_id=19, repository_url=analysis["repository_url"])
+    assert metadata.embedding_backend == "hash"
+
+    framework = answer_repository_question(19, "What framework does this project use?", analysis)
+    port = answer_repository_question(19, "What port does the application use?", analysis)
+    assert framework.sources
+    assert framework.retrieval_method in {"hybrid", "bm25", "evidence_fallback"}
+    assert "fastapi" in framework.answer.lower()
+    assert port.sources
+    assert "8000" in port.answer
+
+
 def test_recommendation_and_evaluation(tmp_path: Path, monkeypatch):
     workspace = tmp_path / "workspace"
     monkeypatch.setattr("app.services.repository_ai.settings.workspace_dir", str(workspace))

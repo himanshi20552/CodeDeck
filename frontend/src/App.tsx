@@ -1552,6 +1552,11 @@ export default function App() {
                           const details = (deployment.details ?? {}) as {
                             target?: string; namespace?: string; image?: string; app_name?: string;
                             ingress_hostname?: string; application_port?: number; failure_reason?: string;
+                            failure_analysis?: {
+                              category?: string; resource?: string | null; likely_cause?: string;
+                              recommended_action?: string; proposed_change?: string; missing_module?: string;
+                              importer?: string; suggestion_only?: boolean;
+                            };
                             logs?: Array<{ time?: string; message?: string }>;
                             smoke?: { status?: string; url?: string | null; message?: string };
                             result?: { rollout?: string; deployment_status?: { ready_replicas?: number; replicas?: number } };
@@ -1573,6 +1578,26 @@ export default function App() {
                                 <span>URL: {details.smoke?.url ?? 'No public hostname configured'}</span>
                               </div>
                               {details.failure_reason && <p className="mt-2 text-red-400">{details.failure_reason}</p>}
+                              {details.failure_analysis && (
+                                <section className="mt-3 border-l-2 border-violet-400 bg-violet-50/80 px-3 py-2 text-sm text-slate-800">
+                                  <p className="font-semibold text-slate-950">
+                                    Deployment diagnosis{details.failure_analysis.resource ? ` · ${details.failure_analysis.resource}` : ''}
+                                  </p>
+                                  {details.failure_analysis.likely_cause && <p className="mt-1">{details.failure_analysis.likely_cause}</p>}
+                                  {details.failure_analysis.missing_module && (
+                                    <p className="mt-1 text-slate-700">
+                                      Missing module: <code>{details.failure_analysis.missing_module}</code>
+                                      {details.failure_analysis.importer ? <> · imported by <code>{details.failure_analysis.importer}</code></> : null}
+                                    </p>
+                                  )}
+                                  {details.failure_analysis.recommended_action && (
+                                    <p className="mt-1"><span className="font-medium">Recommended fix:</span> {details.failure_analysis.recommended_action}</p>
+                                  )}
+                                  {details.failure_analysis.suggestion_only && (
+                                    <p className="mt-1 text-slate-600">Review and commit this source change, then stage again. CodeDeck never changes repository source files automatically.</p>
+                                  )}
+                                </section>
+                              )}
                               {deployment.deployment_type === 'remote_staging' && deployment.status === 'SUCCEEDED' && (
                                 <button
                                   onClick={async () => {

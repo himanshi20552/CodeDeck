@@ -19,6 +19,21 @@ def test_scheduling_events_are_classified_only_from_actual_event_text():
     assert "scheduler output" in explanation["likely_cause"]
 
 
+def test_node_esm_missing_module_gives_a_repository_safe_fix_recommendation():
+    output = (
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/app/src/utils/asyncHandler.js' "
+        "imported from /app/src/controllers/user.controller.js"
+    )
+    explanation = explain_deployment_failure(output)
+    assert explanation["category"] == "application_source"
+    assert explanation["resource"] == "Node.js ESM import"
+    assert explanation["suggestion_only"] is True
+    assert explanation["auto_fix_available"] is False
+    assert explanation["missing_module"] == "src/utils/asyncHandler.js"
+    assert explanation["importer"] == "src/controllers/user.controller.js"
+    assert "case-sensitive" in explanation["recommended_action"]
+
+
 def test_unknown_error_preserves_evidence_and_does_not_invent_root_cause():
     output = "operation stopped"
     explanation = explain_deployment_failure(output)

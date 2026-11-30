@@ -1,6 +1,22 @@
 """Conservative failure summaries derived from persisted command and cluster output."""
 from __future__ import annotations
 
+import re
+
+
+_NODE_ESM_MISSING_MODULE = re.compile(
+    r"Cannot find module ['\"](?P<module>[^'\"]+)['\"] imported from (?P<importer>\S+)",
+    re.IGNORECASE,
+)
+
+
+def _workspace_path(path: str) -> str:
+    """Return a display-only repository-relative path from a container path."""
+    normalized = path.replace("\\", "/")
+    if normalized.startswith("/app/"):
+        return normalized[len("/app/"):]
+    return normalized.removeprefix("./")
+
 
 def explain_deployment_failure(message: str | None, logs: list[dict] | None = None) -> dict:
     original = (message or "").strip()
@@ -12,7 +28,33 @@ def explain_deployment_failure(message: str | None, logs: list[dict] | None = No
               "likely_cause": "The worker reported a failure, but available output does not identify a specific cause.",
               "evidence": original[:4000] or "No worker error text was persisted.",
               "recommended_action": "Inspect the full deployment logs and Kubernetes events before changing application or cluster configuration."}
-    if "persistentvolumeclaim" in lower or "persistent volume claim" in lower or "unboundimmediate" in lower:
+    missing_module = _NODE_ESM_MISSING_MODULE.search(evidence_text)
+    if missing_module:
+        module_path = _workspace_path(missing_module.group("module"))
+        importer_path = _workspace_path(missing_module.group("importer"))
+        result.update(
+            category="application_source",
+            resource="Node.js ESM import",
+            suggestion_only=True,
+            auto_fix_available=False,
+            missing_module=module_path,
+            importer=importer_path,
+            likely_cause=(
+                f"The deployed commit imports {module_path} from {importer_path}, "
+                "but that module is absent from the Linux container."
+            ),
+            recommended_action=(
+                f"Verify that {module_path} is committed to the repository, then make the import in "
+                f"{importer_path} match the file's exact path and letter casing. Linux containers are "
+                "case-sensitive. If the source is TypeScript, build it and run the compiled output rather "
+                "than importing an uncompiled JavaScript file."
+            ),
+            proposed_change=(
+                f"Restore or commit {module_path}, or correct the import in {importer_path} to the exact "
+                "repository filename before staging again."
+            ),
+        )
+    elif "persistentvolumeclaim" in lower or "persistent volume claim" in lower or "unboundimmediate" in lower:
         result.update(category="storage", resource="persistent volume claim",
                       likely_cause="Kubernetes output identifies a storage claim that is not bound or available.",
                       recommended_action="Inspect the claim status, storage class, capacity, and provisioning events. Preserve existing volume data.")

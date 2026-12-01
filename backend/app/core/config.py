@@ -43,7 +43,8 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_base_url: str = "https://cloud.langfuse.com"
-    langfuse_capture_content: bool = False
+    langfuse_diagnostic_token: str = ""
+    langfuse_capture_content: bool = True
     semantic_embeddings_enabled: bool = True
     semantic_min_similarity: float = Field(default=0.35, ge=0, le=1)
     llm_timeout_seconds: int = Field(default=45, ge=1, le=600)

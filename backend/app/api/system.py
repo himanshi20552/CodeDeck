@@ -12,7 +12,15 @@ from app.db.models import Deployment, WorkerHeartbeat
 from app.core.config import settings
 from app.services.repository_ai import get_active_ai_provider
 from app.services.observability import langfuse_status, metrics_status
+import secrets
 
+from fastapi import APIRouter, Header, HTTPException
+
+from app.services.observability import (
+    langfuse_status,
+    metrics_status,
+    run_langfuse_diagnostic
+)
 router = APIRouter(prefix="/api/system", tags=["system"])
 logger = logging.getLogger("deploymind")
 
@@ -163,3 +171,27 @@ def worker_status() -> dict:
 @router.get("/worker")
 def get_worker_status():
     return worker_status()
+
+@router.post("/langfuse-test")
+def test_langfuse_delivery(
+    x_diagnostic_token: str | None = Header(
+        default=None,
+        alias="X-Diagnostic-Token"
+    )
+):
+    expected_token = settings.langfuse_diagnostic_token
+
+    # Keep endpoint disabled unless a diagnostic token is configured.
+    if not expected_token:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    if (
+        not x_diagnostic_token
+        or not secrets.compare_digest(
+            x_diagnostic_token,
+            expected_token
+        )
+    ):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    return run_langfuse_diagnostic()

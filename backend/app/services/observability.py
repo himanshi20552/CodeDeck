@@ -240,3 +240,72 @@ def update_observation(observation: Any | None, **values: Any) -> None:
         observation.update(**values)
     except Exception as exc:
         logger.warning("Could not update Langfuse observation (%s)", type(exc).__name__)
+
+def run_langfuse_diagnostic() -> dict[str, Any]:
+    """Verify Langfuse authentication and submit a test observation."""
+
+    if not settings.langfuse_public_key or not settings.langfuse_secret_key:
+        return {
+            "status": "not_configured",
+            "message": "Langfuse credentials are missing."
+        }
+
+    try:
+        from langfuse import get_client
+        client = get_client()
+    except Exception as exc:
+        logger.warning(
+            "Langfuse client initialization failed (%s)",
+            type(exc).__name__
+        )
+        return {
+            "status": "failed",
+            "stage": "client_initialization",
+            "error_type": type(exc).__name__
+        }
+
+    try:
+        client.auth_check()
+    except Exception as exc:
+        logger.warning(
+            "Langfuse authentication failed (%s)",
+            type(exc).__name__
+        )
+        return {
+            "status": "failed",
+            "stage": "authentication",
+            "error_type": type(exc).__name__
+        }
+
+    try:
+        with client.start_as_current_observation(
+            as_type="span",
+            name="codedeck_render_diagnostic",
+            metadata={
+                "source": "codedeck",
+                "purpose": "connectivity_diagnostic"
+            }
+        ) as observation:
+            observation.update(
+                output="Langfuse diagnostic event"
+            )
+
+        client.flush()
+
+    except Exception as exc:
+        logger.warning(
+            "Langfuse event submission failed (%s)",
+            type(exc).__name__
+        )
+        return {
+            "status": "failed",
+            "stage": "event_submission",
+            "error_type": type(exc).__name__
+        }
+
+    return {
+        "status": "success",
+        "authentication": "verified",
+        "event": "flushed",
+        "trace_name": "codedeck_render_diagnostic"
+    }
